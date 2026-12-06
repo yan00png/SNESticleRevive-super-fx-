@@ -17,7 +17,7 @@
 #define SNPPU_BG_CACHE_ROWMEMO_MULTI 1
 #endif
 #if SNPPU_BG_CACHE_ROWMEMO_MULTI
-#define SNPPU_BG_ROWMEMO_SLOTS 32u
+#define SNPPU_BG_ROWMEMO_SLOTS 128u
 #else
 #define SNPPU_BG_ROWMEMO_SLOTS 1u
 #endif
@@ -80,17 +80,30 @@ struct SnesPPUVramStampT
 			for (Uint32 i = 0; i < 1024; ++i) uChunks32[i] = uEpoch;
 			return bWrapped;
 		}
-		while (nWords)
-		{
-			Uint32 uAddress = uWordAddress & 0x7FFFu;
-			Uint32 nStep = 16u - (uAddress & 15u);
-			uPages[uAddress >> 10] = uEpoch;
-			uBlocks[uAddress >> 4] = uEpoch;
-			uChunks32[uAddress >> 5] = uEpoch;
-			if (nStep > nWords) nStep = nWords;
-			uWordAddress = (uAddress + nStep) & 0x7FFFu;
-			nWords -= nStep;
-		}
+        // Common single-word and short writes touch just one 16-word block.
+        const Uint32 start = uWordAddress & 0x7FFFu;
+        if (nWords <= 16u - (start & 15u))
+        {
+            uPages[start >> 10] = uEpoch;
+            uBlocks[start >> 4] = uEpoch;
+            uChunks32[start >> 5] = uEpoch;
+            return bWrapped;
+        }
+        // A bulk DMA touches consecutive stamps, with at most one VRAM wrap.
+        // Mark each dependency granularity once instead of rewriting the
+        // same page and 32-word stamp for every 16-word block.
+        Uint32 first = start;
+        while (nWords)
+        {
+            const Uint32 count = nWords < 0x8000u - first ?
+                nWords : 0x8000u - first;
+            const Uint32 last = first + count - 1u;
+            for (Uint32 i = first >> 4; i <= (last >> 4); ++i) uBlocks[i] = uEpoch;
+            for (Uint32 i = first >> 5; i <= (last >> 5); ++i) uChunks32[i] = uEpoch;
+            for (Uint32 i = first >> 10; i <= (last >> 10); ++i) uPages[i] = uEpoch;
+            nWords -= count;
+            first = 0;
+        }
 		return bWrapped;
 	}
 
@@ -168,12 +181,12 @@ struct SnesPPUVramStampT
 		/* Keep a tiny direct-mapped set of exact row dependencies per BG.
 		   The old single entry was excellent inside one 8-line tile row but
 		   guaranteed a cold dependency walk at every row transition, again on
-		   every frame. 32 slots cover the visible Mode-1 tile rows while exact
+		   every frame. 128 slots reduce collisions across HDMA horizontal windows while exact
 		   epoch/state/config comparisons keep collisions conservative misses. */
 		Uint32 uMemoIndex = 0;
 #if SNPPU_BG_CACHE_ROWMEMO_MULTI
 		uMemoIndex = (uMemoState ^ (uMemoState >> 5) ^
-			(uMemoState >> 16) ^ uConfigKey) & (SNPPU_BG_ROWMEMO_SLOTS - 1u);
+			(uMemoState >> 10) ^ (uMemoState >> 16) ^ uConfigKey) & (SNPPU_BG_ROWMEMO_SLOTS - 1u);
 #endif
 		LineMemoT *pMemo = &LineMemo[iBG & 3u][uMemoIndex];
 		if (pMemo->uEpoch && pMemo->uState == uMemoState &&

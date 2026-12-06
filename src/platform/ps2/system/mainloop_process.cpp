@@ -39,6 +39,7 @@ extern "C" {
 #include "gpprim.h"
 #include "hw.h"
 #include "gs.h"
+#include "snes_carrier.h"
 };
 
 extern "C" {
@@ -377,7 +378,7 @@ Bool MainLoopProcess()
                 hidden += extra;
 
                 /* The shared VRAM block is 256 KiB either way:
-                   NES = 256x256 RGBA32, SNES = 512x256 RGBA5551.
+                   NES = 256x256 RGBA32; SNES uses the selected carrier layout.
                    Re-describe it instead of reserving a second texture. */
                 if (_OutTex.uWidth != 256 || _OutTex.eFormat != GS_PSMCT32)
                 {
@@ -401,11 +402,10 @@ Bool MainLoopProcess()
             }
             else
             {
-                /* SNES native hires carrier. PSMCT16 keeps 512x256 at the
-                   same 256 KiB VRAM cost as the old 256x256 PSMCT32 texture. */
-                if (_OutTex.uWidth != 512 || _OutTex.eFormat != GS_PSMCT16)
+                /* Match every GS producer to the selected SNES carrier. */
+                if (_OutTex.uWidth != SNES_CARRIER_WIDTH || _OutTex.eFormat != SNES_CARRIER_PSM)
                 {
-                    TextureNew(&_OutTex, 512, 256, GS_PSMCT16);
+                    TextureNew(&_OutTex, SNES_CARRIER_WIDTH, SNES_CARRIER_HEIGHT, SNES_CARRIER_PSM);
                     TextureSetAddr(&_OutTex, _MainLoop_uOutTexTBP);
                     TextureSetFilter(&_OutTex, g_GskTextureFilter);
                 }
@@ -656,6 +656,8 @@ Bool MainLoopProcess()
                     (unsigned)window.uSession, audio.queued_ee_frames,
                     audio.queued_iop_frames, audio.underruns, audio.silent_frames,
                     audio.backpressure_waits, audio.missed_refills);
+                DLog("[ps2-audio-queue] capacity/min/max=%u/%u/%u",
+                    audio.iop_capacity_frames, audio.iop_min_frames, audio.iop_max_frames);
                 DLog("[ps2-audio-rpc] session=%u submitted/accepted=%u/%u zero/partial=%u/%u stats/service=%u/%u flight/pending=%u/%u",
                     (unsigned)window.uSession, audio.submitted_frames, audio.accepted_frames,
                     audio.zero_accepts, audio.partial_accepts, audio.stats_launches,

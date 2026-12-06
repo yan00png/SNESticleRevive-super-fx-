@@ -10,7 +10,7 @@
 #include <rfauds2/rfauds2.h>
 #include "audio.h"
 
-#define CAPACITY 3072u
+#define CAPACITY 4096u
 #define STREAM 262144u
 static short ring[CAPACITY * 2], request[RFAUDS2_ASYNC_MAX_FRAMES * 2];
 static short expected[STREAM * 2], played[STREAM * 2];
@@ -112,7 +112,7 @@ static int control(void)
 }
 int rfauds2_bind(void) { return control(); }
 int rfauds2_shutdown(void) { return control(); }
-int rfauds2_set_latency_ms(u32 latency) { assert(latency == 64); return control(); }
+int rfauds2_set_latency_ms(u32 latency) { assert(latency == 85); return control(); }
 int rfauds2_set_volume(u32 volume) { assert(volume <= RFAUDS2_VOLUME_MAX); return control(); }
 int rfauds2_start(void)
 {
@@ -123,6 +123,7 @@ int rfauds2_start(void)
     return 0;
 }
 int rfauds2_stop(void) { control(); running = 0; snapshot(); return 0; }
+int rfauds2_reset_stats(void) { control(); underruns = 0; snapshot(); return 0; }
 int rfauds2_flush(void)
 {
     control(); queued = read_pos = write_pos = 0; snapshot(); return 0;
@@ -250,7 +251,7 @@ int main(void)
     Aud_Clearbuff(); reset_oracle();
     consume_rate = 0;
     enqueue(4000, 0);
-    enqueue(512, 0); /* Fill the larger ring after the two primed halves. */
+    enqueue(2048, 0); /* Fill the larger ring after the two primed halves. */
     for (i = 0; i < 40; ++i) { advance(); Aud_Service(); }
     assert(zero_accepts);
     consume_rate = 173;
@@ -278,13 +279,26 @@ int main(void)
     enqueue(4000, 0);
     Aud_Pause();
     assert(!queued && !running && Aud_Buffered() == 0);
-    reset_oracle(); enqueue(3071, 0); drain();
+    reset_oracle(); enqueue(4000, 0); drain();
     controls = sync_controls;
     for (i = 0; i < 20; ++i) {
         advance(); Aud_Service(); (void)Aud_Available(); (void)Aud_Buffered();
     }
     assert(sync_controls == controls && !sync_queries);
     assert(!errors);
+    /* Menu-to-game transition: the old SPU2 stream is running and has
+       starved during ROM loading. Reset the stream and ensure that new
+       gameplay PCM does not start until the prebuffer threshold. */
+    underruns = 17;
+    Aud_Clearbuff(); Aud_Play(); reset_oracle();
+    assert(!running && !queued && Aud_GetOutputStats(&stats) && !stats.underruns);
+    enqueue(798, 0);
+    for (i = 0; i < 8; ++i) { advance(); Aud_Service(); }
+    assert(queued == 798 && !running);
+    enqueue(3200, 0);
+    for (i = 0; i < 12; ++i) { advance(); Aud_Service(); }
+    assert(running);
+    drain();
     /* Main producer and I/O helper race at the public boundary. All mock
        protocol progress is inside that boundary during this stress phase. */
     Aud_Clearbuff(); reset_oracle();

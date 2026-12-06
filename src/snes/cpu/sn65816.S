@@ -157,6 +157,8 @@
 		or t1,t1,t0 ;\
 		lw t2,SNCPU_Counter2 ;\
 		subu t2,t2,R_Cycles ;\
+        lw t0,SNCPU_nAbortCycles ;\
+        subu t2,t2,t0 ;\
 		andi t2,t2,0xFFFF ;\
 		or t2,t2,t1 ;\
 		lui t0,%hi(g_SNCPU_SA1BusEventCount) ;\
@@ -261,6 +263,8 @@
 94:		lw		t1,SNCPU_Counter2			;\
 		subu		t1,t1,R_Cycles				;\
 		subu		t1,t1,_cycles				;\
+        lw t2,SNCPU_nAbortCycles ;\
+        subu t1,t1,t2 ;\
 		sltiu t2,t1,SNCPU_SA1_BUS_UNIT_MAX ;\
 		beq t2,zr,90f ;\
 		sll t2,t0,12 ;\
@@ -290,6 +294,8 @@
 		SNCPU_SA1_EXEC_GUARD(85f)			\
 		lw		t0,SNCPU_Counter2			;\
 		subu		t0,t0,R_Cycles				;\
+        lw t1,SNCPU_nAbortCycles ;\
+        subu t0,t0,t1 ;\
 		subu		t0,t0,_cycles				;\
 		lw t1,SP_SA1RomEnd ;\
 		sltu t1,t0,t1 ;\
@@ -312,6 +318,8 @@
 #define SNCPU_SA1_IRAM_PENALTY() \
 		lw		t0,SNCPU_Counter2			;\
 		subu		t0,t0,R_Cycles				;\
+        lw t1,SNCPU_nAbortCycles ;\
+        subu t0,t0,t1 ;\
 		addiu		t0,t0,-SNCPU_CYCLE_FAST		;\
 		lw t1,SP_SA1IramEnd ;\
 		sltu t1,t0,t1 ;\
@@ -484,7 +492,7 @@
 		addiu	t2,R_Cycles,-((_TailCycles) * SNCPU_CYCLE_FAST) ;\
 		blez	t2,9f							;\
 		nop									;\
-		sw		t2,SNCPU_nAbortCycles				;\
+		sw		R_Cycles,SNCPU_nAbortCycles				;\
 		move	R_Cycles,zr						;\
 9:
 
@@ -673,7 +681,10 @@
 		move	R_Addr,_addr			;\
 		move	_data,R_Data
 
-#define SNCPU_READ16_DPX(_addr,_data) SNCPU_READ16_WRAP16(_addr,_data)
+#define SNCPU_READ16_DPX(_addr,_data) \
+        jal     _SNCPU_Read16DPX        ;\
+        move    R_Addr,_addr            ;\
+        move    _data,R_Data
 
 #define SNCPU_WRITE8(_addr,_data)  	   \
 		move	R_Addr, _addr		;  \
@@ -1288,13 +1299,13 @@ _SNCPU_Write16_Fast:
 
 		bne		t1,t2,_SNCPU_Write16_Slow				// reads from different banks? go to slow version
         addu	t0,t0,R_pCpu							// t0 -> Bank[bank]
-		addiu	R_CpuCycle,R_CpuCycle,2
 
         lh		t2,SNCPU_uBankCycle(t0)					// t2 = bank cycle count | (bRAM << 8)
         lw		t1,SNCPU_pMem(t0)						// t1 = bank addr
 
-        bgez	t2,_SNCPU_Write16Trap					// if !RAM goto write trap
+        bgez	t2,_SNCPU_Write16_Slow					// if !RAM goto write trap
         andi	t2,t2,0xFF								// t2 = nCycles
+        addiu   R_CpuCycle,R_CpuCycle,2
 
         addu	t0,t1,R_Addr							// t0 = bank read addr +  R_Addr
         srl		t1,R_Data,8								// t1 = high byte
@@ -1314,48 +1325,8 @@ _SNCPU_Write16_Fast:
         nop
 #endif
 
-_SNCPU_Write16Trap:
-		subu	R_Cycles, R_Cycles, t2					// consume cycles for memory access
-		subu	R_Cycles, R_Cycles, t2					// consume cycles for memory access
-		sw		t0,SP_SaveTrap
-		SNCPU_SA1_TRACK(R_Addr,t2,2)
-		lw		t0,SP_SaveTrap
-        lw		t1,SNCPU_WriteTrap(t0)					// t1 -> trap handler
-
-		// save volatile and temporary registers
-		sw		ra,SP_RA1
-		sw		R_Data,SP_Data0
-        SNCPU_SAVEREGSTATE()
-
-        sw		t1, SP_SaveTrap
-
-		// call trap handler
-		move	a0, R_pCpu
-		addiu	a1, R_Addr, 0
-        andi	a2,R_Data, 0xFF
-		sb		a2,SNCPU_uOpenBus
-		jalr	t1
-        nop
-
-		lw		R_Data,SP_Data0
-        lw		t1, SP_SaveTrap
-
-		// call trap handler
-		move	a0, R_pCpu
-		addiu	a1, R_Addr, 1
-        srl		a2,R_Data,8
-        andi	a2,a2, 0xFF
-		sb		a2,SNCPU_uOpenBus
-		jalr	t1
-        nop
-
-		// restore volatile and temporary registers
-		lw		ra,SP_RA1
-		lw		R_Data,SP_Data0
-        SNCPU_LOADREGSTATE()
-
-		jr		ra
-        nop
+/* Trapped words use the byte path: each transaction gets its own
+   cycle debit and open-bus value, and resolves the current memory map. */
 
 /* Store a word without allowing the high byte to carry into the next bank.
    This is the 65816 rule for 16-bit direct, stack-relative, and indirect
@@ -1676,15 +1647,15 @@ _SNCPU_Read16_Fast:
 
 		bne		t1,t2,_SNCPU_Read16_Slow				// reads from different banks? go to slow version
         addu	t0,t0,R_pCpu							// t0 -> Bank[bank]
-		addiu	R_CpuCycle,R_CpuCycle,2
 
         lw		t1,SNCPU_pMem(t0)						// t1 = bank addr
         lbu		t2,SNCPU_uBankCycle(t0)					// t2 = bank cycle count
 
-        beq		t1,zr,_SNCPU_Read16Trap					// if bankaddr==0 goto trap
-		subu	R_Cycles, R_Cycles, t2					// consume cycles for first memory access
-
+        beq		t1,zr,_SNCPU_Read16_Slow					// if bankaddr==0 goto trap
         addu	t0,t1,R_Addr							// t0 = bank read addr +  R_Addr
+        addiu   R_CpuCycle,R_CpuCycle,2
+
+        subu    R_Cycles,R_Cycles,t2
 		subu	R_Cycles, R_Cycles, t2					// consume cycles for second memory access
 
 #if defined(SNCPU_ASM_VARIANT_PLAIN)
@@ -1705,41 +1676,8 @@ _SNCPU_Read16_Fast:
         sb		t0,SNCPU_uOpenBus
 #endif
 
-_SNCPU_Read16Trap:
-		subu	R_Cycles, R_Cycles, t2					// consume cycles for second memory access
-		sw		t0,SP_SaveTrap
-		SNCPU_SA1_TRACK(R_Addr,t2,2)
-		lw		t0,SP_SaveTrap
-        lw		t1,SNCPU_ReadTrap(t0)					// t1 -> trap handler
-
-		// save volatile and temporary registers
-		sw		ra,SP_RA1
-        SNCPU_SAVEREGSTATE()
-
-        sw		t1, SP_SaveTrap
-
-		// read lower byte
-		move	a0, R_pCpu
-		jalr	t1
-		addiu	a1, R_Addr,0
-        sb		v0,SP_Data0
-        sb		v0,SNCPU_uOpenBus
-
-        lw		t1, SP_SaveTrap
-
-		// read upper byte
-		move	a0, R_pCpu
-		jalr	t1
-		addiu	a1, R_Addr,1
-        sb		v0,SP_Data1
-        sb		v0,SNCPU_uOpenBus
-
-		lw		ra,SP_RA1
-        lhu		R_Data,SP_Data0
-        SNCPU_LOADREGSTATE()
-
-		jr		ra
-        nop
+/* Trapped words use the byte path: each transaction gets its own
+   cycle debit and open-bus value, and resolves the current memory map. */
 
 /*
 //
@@ -1834,6 +1772,19 @@ _SNCPU_Read16Wrap16:
 		jr		ra
 		lhu		R_Data,SP_Data0
 
+/* (dp,X): only a page-end pointer needs special handling.  E mode
+   wraps the high byte in the effective page even when DL is nonzero. */
+_SNCPU_Read16DPX:
+        andi    t0,R_Addr,0x00FF
+        xori    t0,t0,0x00FF
+        bne     t0,zr,_SNCPU_Read16
+        nop
+        lbu     t1,SNCPU_rE
+        beq     t1,zr,_SNCPU_Read16Wrap16
+        nop
+        b       _SNCPU_Read16DPBytes
+        andi    t0,R_Addr,0xFF00
+
 /* Direct-page indirect pointers additionally wrap inside D's page in
    emulation mode when DL is zero.  R_DPMASK contains both that page base and
    the regular $FFFF bank-wrap mask. */
@@ -1855,6 +1806,7 @@ _SNCPU_Read16DP:
 		beq		t0,t1,_SNCPU_Read16
 		nop
 
+_SNCPU_Read16DPBytes:
 		sw		ra,SP_RA0
 		sw		t0,SP_WrapAddr
 		jal		_SNCPU_Read8

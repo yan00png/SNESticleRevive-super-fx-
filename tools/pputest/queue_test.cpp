@@ -5,6 +5,7 @@
  */
 
 #include <cstdio>
+#include <initializer_list>
 
 #include "types.h"
 #include "snqueue.h"
@@ -20,8 +21,53 @@ static void Check(const char *pName, int nGot, int nExpected)
 	}
 }
 
+template <int N>
+static void CheckPair()
+{
+    SNQueueT<N> q;
+    for(int i=0;i<N-1;++i) Check("pair prefill",q.Enqueue(i,0x2100,i),TRUE);
+    Check("pair rejects one free slot",q.EnqueuePair(99,0x2122,0x55,0xaa),FALSE);
+    for(int i=0;i<N-1;++i) {
+        SNQueueElementT *e=q.Dequeue();
+        Check("pair rejection preserves FIFO",e?e->uData:-1,i);
+    }
+    Check("pair rejection doesn't enqueue a byte",q.IsEmpty(),TRUE);
+    // Tail is at N-1: this pair has to wrap across the ring endpoint.
+    Check("pair admitted across ring wrap",q.EnqueuePair(7,0x210d,0x34,0x12),TRUE);
+    for(int value : {0x34,0x12}) {
+        SNQueueElementT *e=q.Dequeue();
+        Check("pair byte order",e?e->uData:-1,value);
+        Check("pair port",e?e->uAddr:-1,0x210d);
+        Check("pair line",e?e->uCycle:-1,7);
+    }
+    Check("pair fully drained",q.IsEmpty(),TRUE);
+}
+
+template <int N>
+static void CheckGroup()
+{
+    SNQueueT<N> q;
+    const Uint8 offsets[]={0,0,1,1}, data[]={1,2,3,4};
+    for(int i=0;i<N-3;++i) q.Enqueue(i,0x2100,i);
+    Check("group rejects partial capacity",q.EnqueueHDMAGroup(7,0x210d,offsets,data,4),FALSE);
+    for(int i=0;i<N-3;++i) Check("group preserves FIFO",q.Dequeue()->uData,i);
+    Check("group empty after rejection",q.IsEmpty(),TRUE);
+    Check("group wraps",q.EnqueueHDMAGroup(7,0x210d,offsets,data,4),TRUE);
+    for(int i=0;i<4;++i) {
+        SNQueueElementT *e=q.Dequeue();
+        Check("group port",e->uAddr,0x210d+offsets[i]);
+        Check("group byte",e->uData,data[i]);
+        Check("group line",e->uCycle,7);
+    }
+    Check("group empty",q.IsEmpty(),TRUE);
+}
+
 int main()
 {
+    CheckPair<8>();
+    CheckPair<7>();
+    CheckGroup<8>();
+    CheckGroup<7>();
 	SNQueueT<8> queue;
 	SNQueueElementT *pElement;
 	int i;

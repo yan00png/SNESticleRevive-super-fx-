@@ -29,7 +29,7 @@
 static int  _sio_inited = 0;
 /* Universal SNES records carry several named counters. Keep one complete
    schema line intact instead of silently cutting it at the old 256 bytes. */
-static char _dlog_buf[512];
+
 
 #if SNDBG_LOG
 /* Flush once 64 KiB has accumulated. Keep a much larger staging area so a
@@ -248,6 +248,7 @@ void DLog(const char *fmt, ...)
 {
     va_list ap;
     int n;
+    char _dlog_buf[512];
 
     if (!_sio_inited)
     {

@@ -48,6 +48,137 @@ extern "C" void SNCPU_TRAPFUNC TestOpenBusWrite(SNCpuT *cpu, Uint32, Uint8)
 	g_TrapObservedBus = cpu->uOpenBus;
 }
 
+static bool CheckSoftReset(SNCpuT *cpu, Uint8 *memory)
+{
+    bool ok = true;
+    memory[SNCPU_VECTOR_RESET] = 0x34;
+    memory[SNCPU_VECTOR_RESET+1] = 0x82;
+    for (unsigned i=0;i<256;++i)
+    {
+        cpu->Regs.rA.w = 0x4321;
+        cpu->Regs.rX.w = (Uint16)(0x8000 | i);
+        cpu->Regs.rY.w = (Uint16)(0xff00 | (255-i));
+        cpu->Regs.rS.w = (Uint16)(0x4200 | i);
+        cpu->Regs.rDP = 0x1234;
+        cpu->Regs.rDB = 0x7e0000;
+        cpu->Regs.rPC = 0x123456;
+        cpu->Regs.rP = 0xff;
+        cpu->Regs.rE = 0;
+        cpu->uSignal = SNCPU_SIGNAL_IRQ | SNCPU_SIGNAL_NMIEDGE;
+        cpu->nAbortCycles = 42;
+        cpu->uNmiDmaDelay = 24;
+        cpu->uIrqPending = 1;
+        SNCPUReset(cpu,FALSE);
+        ok &= cpu->Regs.rDP == 0 && cpu->Regs.rDB == 0 &&
+              cpu->Regs.rX.w == i && cpu->Regs.rY.w == 255-i &&
+              cpu->Regs.rS.w == (0x100 | i) &&
+              cpu->Regs.rPC == 0x8234 && cpu->Regs.rE == 1 &&
+              cpu->Regs.rP == (SNCPU_FLAG_M|SNCPU_FLAG_X|SNCPU_FLAG_I) &&
+              cpu->Regs.rA.w == 0x4321 && !cpu->uSignal &&
+              !cpu->uNmiDmaDelay && !cpu->uIrqPending && !cpu->nAbortCycles;
+    }
+    std::printf("CPU soft reset: 256 cases %s\n",ok?"PASS":"FAIL");
+    return ok;
+}
+
+struct TimedBusAccess {
+    Uint32 Addr, Clock, Machine;
+    Uint8 Data;
+    bool Write;
+};
+static std::vector<TimedBusAccess> g_TimedBus;
+static Uint8 *g_TimedMem;
+static bool g_AbortTimedWrite;
+static Uint8 TimedRead(SNCpuT *cpu, Uint32 addr)
+{
+    g_TimedBus.push_back({addr,(Uint32)SNCPUGetCounter(cpu,SNCPU_COUNTER_LINE),
+                         cpu->uCpuCycleCount,cpu->uOpenBus,false});
+    return g_TimedMem[addr];
+}
+static void TimedWrite(SNCpuT *cpu, Uint32 addr, Uint8 data)
+{
+    g_TimedBus.push_back({addr,(Uint32)SNCPUGetCounter(cpu,SNCPU_COUNTER_LINE),
+                         cpu->uCpuCycleCount,data,true});
+    g_TimedMem[addr]=data;
+    if (g_AbortTimedWrite) SNCPUAbort(cpu);
+}
+static bool CheckTimedWordBus(SNCpuT *cpu, Uint8 *memory)
+{
+    bool ok=true;
+    g_TimedMem=memory;
+    SNCPUSetTrap(cpu,0x2000,SNCPU_BANK_SIZE,TimedRead,TimedWrite);
+    SNCPUSetMemSpeed(cpu,0x2000,SNCPU_BANK_SIZE,8);
+    unsigned cases=0;
+    struct Case { Uint8 op; unsigned pc, dp, bytes; bool write, fetch; };
+    const Case tests[]={
+        {0xa5,0x8000,0x2100,2,false,false}, // direct word
+        {0x85,0x8000,0x2100,2,true,false},
+        {0xad,0x8000,0,2,false,false},      // absolute word
+        {0x8d,0x8000,0,2,true,false},
+        {0xa1,0x8000,0x2100,2,false,false}, // indexed indirect pointer
+        {0xb2,0x8000,0x2100,2,false,false},
+        {0xa7,0x8000,0x2100,3,false,false}, // long pointer
+        {0xa9,0x2200,0,3,false,true},      // opcode + word operand
+        {0x5c,0x2200,0,4,false,true}       // opcode + long operand
+    };
+    for (const Case &test : tests)
+    for (unsigned offset : {0x34u,0xfeu,0xffu})
+    {
+        cpu->Regs.rA.w=0x1234;cpu->Regs.rX.w=0;cpu->Regs.rY.w=0;
+        cpu->Regs.rPC=test.pc;cpu->Regs.rE=0;cpu->Regs.rP=SNCPU_FLAG_I;
+        cpu->Regs.rDP=test.dp;cpu->Regs.rDB=0;cpu->Regs.rS.w=0x1ff;
+        cpu->Cycles=1;cpu->uSignal=0;cpu->uIrqPending=cpu->uNmiDmaDelay=0;
+        cpu->uCpuCycleCount=0;cpu->Counter[SNCPU_COUNTER_LINE]=1;
+        memory[test.pc]=test.op;
+        memory[test.pc+1]=(Uint8)offset;
+        memory[test.pc+2]=0x21;memory[test.pc+3]=0x00;
+        unsigned addr=0x2100+offset;
+        if (!test.fetch) { memory[addr]=0x00;memory[addr+1]=0x40;memory[addr+2]=0x00; }
+        g_TimedBus.clear();
+        SNCPUExecuteOne(cpu);
+        if(g_TimedBus.size()!=test.bytes){ok=false;continue;}
+        for(unsigned i=0;i<g_TimedBus.size();++i)
+        {
+            const TimedBusAccess &a=g_TimedBus[i];
+            ok &= a.Addr==(test.fetch?test.pc:addr)+i && a.Write==test.write;
+            if(i) {
+                ok &= a.Clock==g_TimedBus[i-1].Clock+8;
+                ok &= a.Machine==g_TimedBus[i-1].Machine+1;
+            }
+            if(test.write) ok &= a.Data==(i?0x12:0x34);
+        }
+        ++cases;
+    }
+    // STA $2134 with an abort in both callbacks. The second byte must
+    // still see its own clock, and the scheduler gets the real remainder.
+    g_AbortTimedWrite=true;
+    for (unsigned budget : {27u,100u,1000u})
+    {
+        cpu->Regs.rPC=0x8000;cpu->Regs.rP=SNCPU_FLAG_I;cpu->Regs.rE=0;
+        cpu->Regs.rA.w=0x1234;cpu->Regs.rDB=0;
+        cpu->Cycles=budget;cpu->Counter[SNCPU_COUNTER_LINE]=budget;
+        cpu->uSignal=0;cpu->uCpuCycleCount=0;
+        // STA abs costs three fast fetches plus two slow I/O writes.
+        memory[0x8000]=0x8d;memory[0x8001]=0x34;memory[0x8002]=0x21;
+        memory[0x8003]=0xea;
+        g_TimedBus.clear();
+        ok &= !SNCPUExecute(cpu);
+        ok &= g_TimedBus.size()==2 && cpu->Regs.rPC==0x8003 &&
+              cpu->Cycles==(Int32)budget-34 && cpu->nAbortCycles==0 &&
+              cpu->uCpuCycleCount==5;
+        if (g_TimedBus.size()==2)
+            ok &= g_TimedBus[0].Clock==26 && g_TimedBus[1].Clock==34 &&
+                  g_TimedBus[0].Machine==4 && g_TimedBus[1].Machine==5;
+        ++cases;
+    }
+    g_AbortTimedWrite=false;
+    SNCPUSetBank(cpu,0x2000,SNCPU_BANK_SIZE,memory+0x2000,TRUE);
+    SNCPUSetMemSpeed(cpu,0x2000,SNCPU_BANK_SIZE,SNCPU_CYCLE_FAST);
+    SNCPUMirror24BitBus(cpu);
+    std::printf("CPU word/long per-byte bus timing: %u cases %s\n",cases,ok?"PASS":"FAIL");
+    return ok;
+}
+
 static bool CheckOpenBus(SNCpuT *cpu, Uint8 *memory)
 {
 	bool ok = true;
@@ -105,6 +236,13 @@ static bool Check24BitBusWrap(SNCpuT *cpu, Uint8 *memory)
     ok &= SNCPURead8(cpu, 0xff000123u)==0xC3;
     SNCPUWrite8(cpu,0xff000123u,0x5A);
     ok &= memory[0x0123]==0x5A;
+    memory[0x101]=0x78; memory[0x102]=0x56; memory[0x103]=0x34;
+    ok &= SNCPURead16(cpu,0xff000101)==0x5678 && cpu->uOpenBus==0x56;
+    ok &= SNCPURead24(cpu,0x1000101)==0x345678 && cpu->uOpenBus==0x34;
+    SNCPUWrite16(cpu,0x1000101,0xabcd);
+    ok &= memory[0x101]==0xcd && memory[0x102]==0xab && cpu->uOpenBus==0xab;
+    memory[0x1fff]=0x22; memory[0x2000]=0x33; memory[0x2001]=0x44;
+    ok &= SNCPURead24(cpu,0x1fff)==0x443322 && cpu->uOpenBus==0x44;
     memory[0xffffff]=0x34; memory[0]=0x12; memory[1]=0x56;
     ok &= SNCPURead16(cpu,0xffffff)==0x1234;
     ok &= SNCPURead24(cpu,0xffffff)==0x561234;
@@ -402,6 +540,80 @@ static bool CheckBlockMoveBoundaries(SNCpuT *cpu, Uint8 *memory)
     return ok;
 }
 
+/* Independent expected state and cycle counts for the CPU ROM failures.
+   Pointer reads must stay in the correct page; a native pointer wraps only
+   at the bank boundary. Exercise both reading and writing (dp,X). */
+static bool CheckAddressingAndReturns(SNCpuT *cpu, Uint8 *memory)
+{
+    bool ok = true;
+    unsigned cases = 0;
+    struct PointerCase { unsigned e, dp, x, operand, low, high; };
+    const PointerCase pointers[] = {
+        {1,0x0100,0x10,0xef,0x01ff,0x0100},
+        {1,0x011a,0xee,0xf7,0x02ff,0x0200},
+        {1,0xff00,0x10,0xef,0xffff,0xff00},
+        {1,0x0100,0x10,0xee,0x01fe,0x01ff},
+        {0,0x0100,0x10,0xef,0x01ff,0x0200},
+        {0,0x011a,0xee,0xf7,0x02ff,0x0300},
+        {0,0xff00,0x10,0xef,0xffff,0x0000},
+    };
+    const Uint32 pc = 0x018000;
+    for (const auto &t : pointers) for (unsigned op : {0xa1u,0x81u,0x61u}) {
+        // Distinct high-byte values in all candidate pages to catch bad reads.
+        unsigned next=(t.low+1)&0xffff, page=t.low&0xff00;
+        memory[next]=0x56; memory[page]=0x56;
+        memory[t.low]=0x34; memory[t.high]=0x12;
+        memory[0x7f1234]=0xed; memory[0x7f5634]=0x97;
+        memory[pc]=op; memory[pc+1]=t.operand;
+        cpu->Regs.rPC=pc; cpu->Regs.rDP=t.dp; cpu->Regs.rX.w=t.x;
+        cpu->Regs.rY.w=0; cpu->Regs.rDB=0x7f0000;
+        cpu->Regs.rA.w=0x1112; cpu->Regs.rS.w=0x1ff;
+        cpu->Regs.rE=t.e; cpu->Regs.rP=0x31;
+        cpu->uSignal=0; cpu->Cycles=1000; cpu->uTestCycles=0;
+        SNCPUExecuteOne(cpu);
+        unsigned expected=op==0xa1?0x11ed:op==0x61?0x1100:0x1112;
+        unsigned flags=op==0xa1?0xb1:op==0x61?0x33:0x31;
+        ok &= cpu->Regs.rA.w==expected && cpu->Regs.rP==flags;
+        ok &= cpu->Regs.rPC==pc+2 && cpu->uTestCycles==6+bool(t.dp&0xff);
+        ok &= memory[0x7f1234]==(op==0x81?0x12:0xed);
+        ok &= memory[0x7f5634]==0x97;
+        memory[next]=memory[page]=memory[t.low]=memory[t.high]=0;
+        memory[0x7f1234]=memory[0x7f5634]=0;
+        ++cases;
+    }
+    for(unsigned e : {0u,1u}) for(unsigned bank : {0u,0x7eu,0xffu})
+    for(unsigned ret : {0x1234u,0xffffu}) {
+        memory[pc]=0x6b;
+        memory[0x1f0]=ret; memory[0x1f1]=ret>>8; memory[0x1f2]=bank;
+        cpu->Regs.rPC=pc; cpu->Regs.rS.w=0x1ef;
+        cpu->Regs.rP=0x34; cpu->Regs.rE=e; cpu->uSignal=0;
+        cpu->Cycles=1000; cpu->uTestCycles=0;
+        SNCPUExecuteOne(cpu);
+        ok &= cpu->Regs.rPC==((bank<<16)|((ret+1)&0xffff));
+        ok &= cpu->Regs.rS.w==0x1f2 && cpu->uTestCycles==6;
+        ++cases;
+    }
+    for(unsigned e : {0u,1u}) {
+        memory[pc]=0xfc; memory[pc+1]=memory[pc+2]=0xff;
+        memory[0x010080]=0x00; memory[0x010081]=0x90;
+        memory[0x00ff]=memory[0x0100]=memory[0x01ff]=0;
+        cpu->Regs.rPC=pc; cpu->Regs.rX.w=0x81; cpu->Regs.rS.w=0x100;
+        cpu->Regs.rP=0x34; cpu->Regs.rE=e; cpu->uSignal=0;
+        cpu->Cycles=1000; cpu->uTestCycles=0;
+        SNCPUExecuteOne(cpu);
+        ok &= cpu->Regs.rPC==0x019000;
+        ok &= cpu->Regs.rS.w==(e?0x1fe:0x00fe) && cpu->uTestCycles==8;
+        ok &= memory[0x100]==0x80 && memory[0xff]==0x02 && memory[0x1ff]==0;
+        ++cases;
+    }
+    memory[pc]=memory[pc+1]=memory[pc+2]=0;
+    memory[0x1f0]=memory[0x1f1]=memory[0x1f2]=0;
+    memory[0x010080]=memory[0x010081]=0;
+    memory[0xff]=memory[0x100]=memory[0x1ff]=0;
+    std::printf("DPX/RTL/JSR addressing and stack: %u cases %s\n",cases,ok?"PASS":"FAIL");
+    return ok;
+}
+
 static unsigned ParseNumber(const std::string &text)
 {
 	return (unsigned)std::strtoul(text.c_str(), NULL, 10);
@@ -499,12 +711,12 @@ int main(int argc, char **argv)
 	SNCPUSetMemSpeed(&cpu, 0, SNCPU_MEM_SIZE, SNCPU_CYCLE_FAST);
 	SNCPUMirror24BitBus(&cpu);
 	SNCPUSetExecuteFunc(SNCPUExecute_C);
-	if (!CheckOpenBus(&cpu, memory) || !Check24BitBusWrap(&cpu, memory))
+	if (!CheckSoftReset(&cpu, memory) || !CheckTimedWordBus(&cpu, memory) || !CheckOpenBus(&cpu, memory) || !Check24BitBusWrap(&cpu, memory))
 	{
 		std::free(memory);
 		return 1;
 	}
-	if (!CheckInterruptSemantics(&cpu, memory) || !CheckBlockMove(&cpu, memory) || !CheckBlockMoveBoundaries(&cpu, memory))
+	if (!CheckInterruptSemantics(&cpu, memory) || !CheckBlockMove(&cpu, memory) || !CheckBlockMoveBoundaries(&cpu, memory) || !CheckAddressingAndReturns(&cpu, memory))
 	{
 		std::free(memory);
 		return 1;

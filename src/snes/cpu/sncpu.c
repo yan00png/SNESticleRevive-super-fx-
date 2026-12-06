@@ -334,6 +334,7 @@ void SNCPUReset(SNCpuT *pCpu, Bool bHardReset)
 	}
 
 	// no IRQ
+    pCpu->nAbortCycles = 0;
 	pCpu->uSignal = 0;
 	pCpu->uNmiDmaDelay = 0;
 	pCpu->uIrqPending = 0;
@@ -344,6 +345,12 @@ void SNCPUReset(SNCpuT *pCpu, Bool bHardReset)
 	pCpu->Regs.rP  = SNCPU_FLAG_M | SNCPU_FLAG_X |  SNCPU_FLAG_I;
 	// set emulation bit
 	pCpu->Regs.rE  = 1;
+    /* RESET forces the direct page/data bank to zero and truncates the
+       index registers to eight bits even when coming from native mode. */
+    pCpu->Regs.rDP = 0;
+    pCpu->Regs.rDB = 0;
+    pCpu->Regs.rX.b.h = 0;
+    pCpu->Regs.rY.b.h = 0;
 	// reset pc
 	pCpu->Regs.rPC = SNCPURead16(pCpu, SNCPU_VECTOR_RESET);
 	// A hardware reset starts in emulation mode with S=$01FF.  Keeping the
@@ -582,6 +589,13 @@ Uint8 SNCPURead8(SNCpuT *pCpu, Uint32 Addr)
 
 Uint16 SNCPURead16(SNCpuT *pCpu, Uint32 Addr)
 {
+    Addr &= 0xffffffu;
+    const Uint8 *mem = pCpu->Bank[Addr >> SNCPU_BANK_SHIFT].pMem;
+    if (mem && (Addr & SNCPU_BANK_MASK) < SNCPU_BANK_MASK) {
+        const Uint8 lo = mem[Addr], hi = mem[Addr+1];
+        pCpu->uOpenBus = hi;
+        return (Uint16)(lo | (hi << 8));
+    }
 	Uint32 uData;
 	uData =  SNCPURead8(pCpu, Addr);
 	uData|= (SNCPURead8(pCpu, Addr+1)<<8);
@@ -590,6 +604,13 @@ Uint16 SNCPURead16(SNCpuT *pCpu, Uint32 Addr)
 
 Uint32 SNCPURead24(SNCpuT *pCpu, Uint32 Addr)
 {
+    Addr &= 0xffffffu;
+    const Uint8 *mem = pCpu->Bank[Addr >> SNCPU_BANK_SHIFT].pMem;
+    if (mem && (Addr & SNCPU_BANK_MASK) < SNCPU_BANK_MASK-1u) {
+        const Uint8 lo = mem[Addr], mid = mem[Addr+1], hi = mem[Addr+2];
+        pCpu->uOpenBus = hi;
+        return lo | (mid << 8) | ((Uint32)hi << 16);
+    }
 	Uint32 uData;
 	uData = (SNCPURead8(pCpu, Addr+0) << 0);
 	uData|= (SNCPURead8(pCpu, Addr+1) << 8);
@@ -692,6 +713,14 @@ void  SNCPUWrite8(SNCpuT *pCpu, Uint32 Addr, Uint8 Data)
 
 void  SNCPUWrite16(SNCpuT *pCpu, Uint32 Addr, Uint16 Data)
 {
+    Addr &= 0xffffffu;
+    SNCpuBankT *bank = &pCpu->Bank[Addr >> SNCPU_BANK_SHIFT];
+    if (bank->bRAM && (Addr & SNCPU_BANK_MASK) < SNCPU_BANK_MASK) {
+        bank->pMem[Addr] = (Uint8)Data;
+        bank->pMem[Addr+1] = (Uint8)(Data >> 8);
+        pCpu->uOpenBus = (Uint8)(Data >> 8);
+        return;
+    }
 	SNCPUWrite8(pCpu, Addr + 0, Data >> 0);
 	SNCPUWrite8(pCpu, Addr + 1, Data >> 8);
 }
@@ -957,7 +986,7 @@ void SNCPUSetExecuteFunc(SNCpuExecuteFuncT pFunc)
 	}
 }
 
-Bool SNCPUExecute(SNCpuT *pCpu)
+static inline __attribute__((always_inline)) Bool SNCPUExecuteBody(SNCpuT *pCpu)
 {
     pCpu->nAbortCycles = 0;
 
@@ -971,13 +1000,18 @@ Bool SNCPUExecute(SNCpuT *pCpu)
     // restore cycle count if we were just aborted
     if (pCpu->nAbortCycles != 0)
     {
-        pCpu->Cycles = pCpu->nAbortCycles;
+        pCpu->Cycles += pCpu->nAbortCycles;
         pCpu->nAbortCycles = 0;
         return FALSE;
     } else
     {
         return TRUE;
     }
+}
+
+Bool SNCPUExecute(SNCpuT *pCpu)
+{
+    return SNCPUExecuteBody(pCpu);
 }
 
 Bool SNCPUExecuteOne(SNCpuT *pCpu)
@@ -993,7 +1027,7 @@ Bool SNCPUExecuteOne(SNCpuT *pCpu)
         pCpu->Counter[2]-= delta;
         pCpu->Counter[3]-= delta;
 
-        SNCPUExecute(pCpu);
+        SNCPUExecuteBody(pCpu);
         pCpu->Cycles    += delta;
         pCpu->Counter[0]+= delta;
         pCpu->Counter[1]+= delta;
@@ -1052,18 +1086,14 @@ void SNCPUSetDebug(Bool bDebug, Int32 nDebugCycles)
 
 void SNCPUAbort(SNCpuT *pCpu)
 {
-	if (pCpu->bRunning)
-	{
-		/* A second IRQ/abort in the same trap must not replace the saved
-		   cycle budget with the zero sentinel from the first abort. */
-		if (!pCpu->Cycles && pCpu->nAbortCycles)
-			return;
-		// cpu is executing, so force it to terminate by setting
-		// the cycle count to zero. Termination will
-		// cause the abort handler to be called, then execution will resume
-		pCpu->nAbortCycles = pCpu->Cycles;
-		pCpu->Cycles       = 0;
-	}
+    if (!pCpu->bRunning || pCpu->nAbortCycles || pCpu->Cycles <= 0)
+        return;
+    /* The interpreter exits at the next instruction boundary, not from the
+       middle of a memory callback. Save the remaining budget once; subsequent
+       bytes/internal cycles debit the zero-based live counter and survive
+       the exit. SNCPUGetCounter includes the held budget until then. */
+    pCpu->nAbortCycles = pCpu->Cycles;
+    pCpu->Cycles = 0;
 }
 
 void SNCPUSignalIRQ(SNCpuT *pCpu, Uint32 bEnable)

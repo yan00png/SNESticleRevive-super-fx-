@@ -37,7 +37,6 @@ extern "C" {
 
 /* mc0:/SNESticle (defined in mainloop_globals.cpp). */
 extern Char _SramPath[256];
-extern Char _MainLoop_SaveTitle[];
 extern TextureT _OutTex;
 
 #define VIDEO_ITEM_COUNT 24
@@ -255,17 +254,19 @@ typedef struct
 	Int32  version;
 } VideoCfgHeaderT;
 
+static MemCardStatusE s_videoSaveStatus = MEMCARD_STATUS_ERROR;
+
 static void _VideoCfgPath(char *pOut)
 {
 	strcpy(pOut, _SramPath);
 	strcat(pOut, "/video.cfg");
 }
 
-void VideoSettingsSave(void)
+Bool VideoSettingsSave(void)
 {
 #if PS2_BOOT_RECOVERY
     /* Do not overwrite the user's saved video/device configuration. */
-    return;
+    return FALSE;
 #endif
 	VideoCfgT cfg;
 	char      path[300];
@@ -299,12 +300,15 @@ void VideoSettingsSave(void)
 
 	_VideoCfgPath(path);
 	BgmIOBegin();
-    struct stat st;
-    if (stat(_SramPath, &st) == 0 && S_ISDIR(st.st_mode))
-        MemCardWriteFile(path, (Uint8 *)&cfg, sizeof(cfg));
-    else if (MemCardCreateSave(_SramPath, _MainLoop_SaveTitle, FALSE) >= 0)
-        MemCardWriteFile(path, (Uint8 *)&cfg, sizeof(cfg));
-	BgmIOEnd();
+    /* Check at the explicit save action, not at boot: the card may have
+       been inserted or replaced since starting the emulator. */
+    s_videoSaveStatus = MemCardGetStatus(0);
+    DLog("[video-config] card status=%d", (int)s_videoSaveStatus);
+    Bool saved = MemCardEnsureSaveDirectory(_SramPath) &&
+                 MemCardWriteFile(path, (Uint8 *)&cfg, sizeof(cfg));
+    BgmIOEnd();
+    DLog("[video-config] save path=%s ok=%d", path, (int)saved);
+    return saved;
 }
 
 void VideoSettingsLoad(void)
@@ -435,6 +439,7 @@ void VideoSettingsLoad(void)
 		}
 	}
 
+	DLog("[video-config] load path=%s ok=%d", path, (int)(loaded && cfg.magic == VIDEOCFG_MAGIC));
 	if (loaded && cfg.magic == VIDEOCFG_MAGIC)
 	{
 		/* v1.0.2 allowed both SIO2 storage hooks to be saved at once.
@@ -680,7 +685,7 @@ void CVideoScreen::Draw()
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[1] - scroll, 1, m_iSelect,
 	          I18nTranslate("TV Standard"), pStandard);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[2] - scroll, 2, m_iSelect,
-	          I18nGetText(I18N_WIDESCREEN), pWide);
+	          I18nTranslate("Game 16:9"), pWide);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[3] - scroll, 3, m_iSelect,
 	          I18nGetText(I18N_SNES_COLORS), pColor);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[4] - scroll, 4, m_iSelect,
@@ -689,13 +694,13 @@ void CVideoScreen::Draw()
 	          I18nGetText(I18N_SCANLINES), g_GskScanlines ? I18nGetText(I18N_ON) : I18nGetText(I18N_OFF));
 	snprintf(buf, sizeof(buf), "%d", g_GskOverscan);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[6] - scroll, 6, m_iSelect,
-	          I18nGetText(I18N_OVERSCAN), buf);
+	          I18nTranslate("Game overscan"), buf);
 	snprintf(buf, sizeof(buf), "%d", g_GskDispOffX);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[7] - scroll, 7, m_iSelect,
-	          I18nGetText(I18N_OFFSET_X), buf);
+	          I18nTranslate("Game offset X"), buf);
 	snprintf(buf, sizeof(buf), "%d", g_GskDispOffY);
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[8] - scroll, 8, m_iSelect,
-	          I18nGetText(I18N_OFFSET_Y), buf);
+	          I18nTranslate("Game offset Y"), buf);
 
 	/* Interface */
 	_VideoSection(VIDEO_VIEW_TOP + 126 - scroll, I18nGetText(I18N_INTERFACE));
@@ -771,6 +776,7 @@ void CVideoScreen::Draw()
 	          I18nGetText(I18N_HOSTFS_EMU), HostFsSupportIsEnabled() ? I18nGetText(I18N_ON) : I18nGetText(I18N_OFF));
 	_VideoRow(VIDEO_VIEW_TOP + _VideoItemY[23] - scroll, 23, m_iSelect,
 	          I18nGetText(I18N_SMB_NETWORK), I18nTranslate(SmbGetStatusText()));
+
 
 	UiChromeScroll(scroll > 0,
 	               scroll < VIDEO_CONTENT_H - (VIDEO_VIEW_BOTTOM - VIDEO_VIEW_TOP),
@@ -1035,7 +1041,21 @@ void CVideoScreen::Input(Uint32 buttons, Uint32 trigger)
 		_VideoResetDefaults();
 
 	if (trigger & (PAD_CROSS | PAD_START))
-		VideoSettingsSave();
+    {
+        Bool saved = VideoSettingsSave();
+        if (saved)
+            MainLoopInfoPrintf(60 * 2, "%s", I18nTranslate("Settings saved."));
+        else
+        {
+            char error[48];
+            snprintf(error, sizeof(error), I18nTranslate("Err %d"), MemCardGetLastSaveError());
+            const char *reason = s_videoSaveStatus == MEMCARD_STATUS_UNFORMATTED
+                ? "mc0: is not formatted"
+                : "Settings save failed. Check memory card.";
+            MainLoopModalPrintf(60 * 4, "%s\nmc0: %s",
+                I18nTranslate(reason), error);
+        }
+    }
 
 	(void)buttons;
 }

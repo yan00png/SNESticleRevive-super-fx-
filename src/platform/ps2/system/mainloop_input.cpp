@@ -23,6 +23,7 @@
 
 extern "C" {
 #include "audio.h"
+#include "gskit_backend.h"
 }
 
 #define MENU_REPEAT_DELAY (25)
@@ -279,6 +280,7 @@ void _MainLoopInputProcess(Uint32 buttons)
 
 	trigger = ((buttons ^ lastbuttons) & buttons);
 	lastbuttons = buttons;
+
         if ((buttons & (PAD_L1 | PAD_L2 | PAD_R1 | PAD_R2 |
                     PAD_START | PAD_SELECT)) ==
         (PAD_L1 | PAD_L2 | PAD_R1 | PAD_R2 |

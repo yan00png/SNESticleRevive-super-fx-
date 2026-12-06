@@ -31,12 +31,10 @@ void GSK_Init(int width, int height,
 
 /* ---- Video mode + display offset (selectable in the Settings screen) ----
  *
- * Only the two interlaced outputs are supported. Keep their historical IDs
- * so existing video.cfg files remain compatible: removed IDs 0 (240p/288p)
- * and 2 (480p) are rejected and fall back to 480i when settings are loaded. */
-#define GSK_VIDMODE_240P  0   /* NTSC/PAL 256x240 progressive (CRT/AV)        */
-#define GSK_VIDMODE_480I  1   /* NTSC/PAL 640x480 interlaced source            */
-#define GSK_VIDMODE_1080I 3   /* DTV 1280x960 4:3 window in a 1080i raster     */
+ * Preserve official video.cfg IDs; retired diagnostics fall back to 480i. */
+#define GSK_VIDMODE_240P  0   /* NTSC/PAL 256x240 progressive (CRT/AV) */
+#define GSK_VIDMODE_480I  1   /* NTSC/PAL 640x480 interlaced FIELD */
+#define GSK_VIDMODE_1080I 3   /* DTV 1280x960 4:3 window in a 1080i raster */
 
 /* SD TV-standard policy. AUTO follows the loaded game's region; CONSOLE
    follows the BIOS region. Forced NTSC/PAL are useful for unusual displays. */
@@ -56,23 +54,20 @@ extern int g_GskDispOffY;     /* vertical display offset   (0 = centred) */
 extern int g_GskOverscan;     /* 0..100 shrink of the display area (0 = none) */
 extern int g_GskWidescreen;   /* 0 = 4:3, 1 = safe mode-specific 16:9           */
 extern int g_GskTextureFilter;/* 0 = nearest/sharp, 1 = linear/smooth           */
+/* Passive diagnostics of the production raw carrier. */
+void GSK_RasterBegin(void);
+void GSK_RasterSubmit(int first, unsigned count, unsigned kind);
+void GSK_RasterEnd(void);
+void GSK_RasterReport(unsigned first, unsigned count);
 extern int g_GskScanlines;    /* 0 = off, 1 = translucent scanline overlay      */
 
-/* Switch gameplay presentation without changing the underlying video mode:
-   480i uses the exact-2x 512-source window, while 240p keeps the native
-   256x240 framebuffer and adjusts only the PCRTC aperture. The homebrew UI
-   retains each mode's normal baseline presentation. */
+/* Menu/game transition marker. Does not change scanout or UI transform. */
 void GSK_SetGameplayViewport(int on);
 
-/* Set the display offset live (no VRAM realloc) and remember it for the
-   next GSK_Init. X is in VCK units, matching FCEUmm-PS2. */
+/* Independent game viewport position, overscan and 16:9 letterbox.
+   The selected output mode and frontend layout remain unchanged. */
 void GSK_SetDisplayOffset(int x, int y);
-
-/* Apply overscan (0..100) live by re-emitting the GS DISPLAY register.
-   0 reproduces gsKit's normal output exactly. */
 void GSK_SetOverscan(int percent);
-
-/* Toggle the PCRTC 16:9 presentation live (1 = on, 0 = 4:3). */
 void GSK_SetWidescreen(int on);
 
 /* Tell the backend which TV cadence the loaded content was authored for.
@@ -132,6 +127,11 @@ void GSK_SyncFlip(void);
    draws with the blender's stale offset — shifting the sprite
    hundreds of pixels off-screen (the frozen-menu symptom). */
 void GSK_ResetFrame(void);
+
+/* Final game/background texture: explicit fixed-point UV and independent
+   game geometry. Default 480i duplicates each source row exactly twice. */
+void GSK_DrawScreen(Uint32 tbp, Uint32 width, Uint32 psm, int linear,
+                    Uint32 firstLine, Uint32 lines, Uint32 rgba, int scanlines);
 
 /* Force a TEXFLUSH next time we draw a textured prim. Used by the
    SNES blender after it overwrites texture VRAM via raw DMA. */

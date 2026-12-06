@@ -11,8 +11,8 @@ extern void DLog(const char *fmt, ...);
 #define AUD_EE_FRAMES 8192u
 #define AUD_EE_MASK (AUD_EE_FRAMES - 1u)
 /* More headroom for transient late frames, not sustained slowdown. */
-#define AUD_LATENCY_MS 64u
-#define AUD_PREBUFFER_FRAMES 2560u
+#define AUD_LATENCY_MS 85u
+#define AUD_PREBUFFER_FRAMES 3584u
 
 static short s_pcm[AUD_EE_FRAMES * 2u] __attribute__((aligned(64)));
 static unsigned int s_read, s_write, s_count, s_flight_frames;
@@ -95,7 +95,10 @@ static void Aud_TryStart(int force)
     if (!s_ready || !s_play_requested || s_running || s_pending != AUD_IDLE)
         return;
     if (rfauds2_get_cached_stats(&stats) < 0) return;
-    if (stats.queued_frames < AUD_PREBUFFER_FRAMES && !force) return;
+    unsigned int target = AUD_PREBUFFER_FRAMES;
+    if (stats.capacity_frames && stats.capacity_frames < target)
+        target = stats.capacity_frames;
+    if (stats.queued_frames < target && !force) return;
     if (!stats.queued_frames) return;
     if (Aud_Result(rfauds2_start(), "start")) s_running = 1;
 }
@@ -150,7 +153,7 @@ static int Locked_Aud_Init(int sync, int buffersize, int maxenqueuesamples)
     s_play_requested = 1;
     result = rfauds2_bind();
     if (!Aud_Result(result, "bind")) return result;
-    /* 64 ms = 3072 frames; prebuffer five 512-frame blocks. */
+    /* 85 ms rounds to the 4096-frame ring; prebuffer seven 512-frame blocks. */
     result = rfauds2_set_latency_ms(AUD_LATENCY_MS);
     if (!Aud_Result(result, "latency")) return result;
     result = rfauds2_set_volume(RFAUDS2_VOLUME_MAX);
@@ -257,6 +260,7 @@ static void Locked_Aud_Clearbuff(void)
     if (!s_ready) return;
     if (!Aud_Result(rfauds2_stop(), "stop")) return;
     if (!Aud_Result(rfauds2_flush(), "flush")) return;
+    if (!Aud_Result(rfauds2_reset_stats(), "reset stats")) return;
     s_read = s_write = s_count = s_flight_frames = 0;
     s_submitted = s_accepted = s_zero_accepts = s_partial_accepts = 0;
     s_stats_launches = s_pending_services = 0;
@@ -283,6 +287,9 @@ static int Locked_Aud_GetOutputStats(AudOutputStatsT *output)
     if (!s_ready || !output || rfauds2_get_cached_stats(&stats) < 0) return 0;
     output->queued_ee_frames = s_count;
     output->queued_iop_frames = stats.queued_frames;
+    output->iop_capacity_frames = stats.capacity_frames;
+    output->iop_min_frames = stats.min_queued_frames;
+    output->iop_max_frames = stats.max_queued_frames;
     output->underruns = stats.underruns;
     output->silent_frames = stats.silent_frames;
     output->backpressure_waits = s_backpressure_waits;

@@ -215,15 +215,74 @@ public:
 #endif
 		return bQueued;
 	}
+    _INLINE Bool EnqueueWritePair(Uint32 line, Uint32 addr, Uint8 low, Uint8 high)
+    {
+        const Bool queued=m_Queue.EnqueuePair(line,addr,low,high);
+#if SNDBG_LOG
+        if (queued) g_DbgPPUQueuedWrites += 2;
+#endif
+        return queued;
+    }
+
+    _INLINE Bool EnqueueHDMAGroup(Uint32 line, Uint32 base,
+                                const Uint8 *offsets, const Uint8 *data,
+                                Uint32 count)
+    {
+        const Bool queued = m_Queue.EnqueueHDMAGroup(line, base, offsets, data, count);
+#if SNDBG_LOG
+        if (queued) g_DbgPPUQueuedWrites += count;
+#endif
+        return queued;
+    }
+
 	#endif
 	/* Sync drains even same-line queued writes. Only skip empty work. */
 	_INLINE Bool            NeedsSync(Uint32 uLine)
 	{
-		return (!m_bVBlank && m_uLine <= uLine) || !m_Queue.IsEmpty();
+		return HasPendingLines(uLine) || !m_Queue.IsEmpty();
 	}
+    _INLINE Bool HasPendingLines(Uint32 line) const
+    {
+        return !m_bVBlank && m_uLine <= line;
+    }
+    /* The caller has verified the canonical bus mapping and HBlank.
+       Do not pass queued writes or render the current line early. */
+    _INLINE void WriteCGADDAlreadySynced(Uint8 data)
+    {
+#if SNDBG_DEEP
+        Write8(0x2121, data); // preserve per-port tracing
+#else
+        m_Regs.cgadd.w = (Uint16)data << 1;
+#endif
+    }
+    _INLINE Bool TryWriteCGADDAfterSync(Uint32 line, Uint8 data)
+    {
+        if (NeedsSync(line)) return FALSE;
+        WriteCGADDAlreadySynced(data);
+        return TRUE;
+    }
 	void                    Sync(Uint32 uLine);
 
 	void                    WriteCGDATA(Uint8 uData);
+    // The HDMA caller has already established canonical HBlank access and
+    // an empty/synchronized raster queue. Low bytes only latch; skip the
+    // timed-port call/address decode until the high byte actually commits.
+    _INLINE void WriteCGDATAAlreadySynced(Uint8 data)
+    {
+        if (m_Regs.cgadd.w & 1u) {
+            WriteCGDATA(data);
+            return;
+        }
+#if SNDBG_LOG
+        ++g_DbgCGRAMWrites;
+#endif
+#if SNDBG_DEEP
+        ++g_DbgPPURegWrites[0x22];
+#endif
+        m_CGRAMLatch = data;
+        ++m_Regs.cgadd.w;
+    }
+
 	void                    WriteOAMDATA(Uint8 uData);
 	void                    WriteOAMBlock(const Uint8 *pData, Int32 nBytes);
 	void                    WriteVMDATAL(Uint8 uData);

@@ -33,6 +33,7 @@
 extern "C" {
 #include "hw.h"
 #include "gs.h"
+#include "snes_carrier.h"
 #include "gpfifo.h"
 #include "gpprim.h"
 #include "gskit_backend.h"
@@ -397,9 +398,8 @@ void MainLoopRender()
 	static Uint32 _iFrame=0;
         static int whichdrawbuf = 0;
 
-    /* Keep the homebrew/menu on each mode's normal presentation. During
-       gameplay the backend uses the exact-2x 480i source window and the
-       native 240p CRT aperture; 1080i is left unchanged. */
+    /* Mark the presentation state without changing the UI's transform
+       or physical scanout. The game rectangle is drawn independently. */
     GSK_SetGameplayViewport(_bMenu ? 0 : 1);
 
     /* Re-anchor FRAME_1 to gsKit's current draw buffer before any
@@ -409,6 +409,19 @@ void MainLoopRender()
        to a stale (or, after the SNES blender ran, completely wrong)
        buffer and the visible framebuffer flickered black on every
        other frame. See gskit_backend.h for the longer rationale. */
+    Uint32 firstLine = 0, lines = 240;
+    const Bool snesCarrier = (_pSnes && _pSystem == _pSnes &&
+        _OutTex.uWidth == SNES_CARRIER_WIDTH && _OutTex.eFormat == SNES_CARRIER_PSM);
+    if (snesCarrier)
+    {
+        firstLine = 1;
+        lines = _pSnes->GetPPU()->GetFrameVisibleLines();
+        if (lines != 224 && lines != 239) lines = 224;
+    }
+#if SNDBG_LOG
+    if (!_bMenu && !_MainLoop_BlackScreen && snesCarrier)
+        GSK_RasterReport(firstLine, lines);
+#endif
     GSK_ResetFrame();
 
     // render frame
@@ -445,8 +458,6 @@ void MainLoopRender()
 		}
 
 		static Float32 fColor=0.0f;
-		Float32 dx = 0.0f;
-		Float32 dy = 8.0f;
 
 		if (fColor < fDestColor)
 		{
@@ -466,45 +477,17 @@ void MainLoopRender()
 			}
 		}
 
-        PolyBlend(FALSE);
-        PolyTexture(&_OutTex);
-        /* SNES uses a 512-dot PSMCT16 carrier; NES keeps 256 RGBA32.
-           The physical gsKit mode can be 640 pixels wide, so using the
-           texture's real U range preserves SNES hires detail instead of
-           collapsing it before the final display transform. */
-        PolyUV(0,0,(Int32)_OutTex.uWidth,240);
-		PolyColor4f(fColor, fColor, fColor, 1.0f);
-
-                if (g_GskVideoMode == GSK_VIDMODE_240P && _pSystem == _pNes)
-        {
-/*
- * NES 240p overscan compensation.
- *
- * Keep the NES framebuffer at its native 256x240 size and
- * preserve a 1:1 pixel mapping. Only reposition the image
- * to compensate for CRT overscan.
- */
-PolyRect(0.0f, 5.0f, 256.0f, 240.0f);
-        }
-        else
-        {
-PolyRect(0.0f, 7.0f, 256.0f, 240.0f);
-        }
-
-        /* Optional CRT-style scanline overlay. Kept disabled by default and
-           hidden while menus are open so configuration text stays clean. */
-        if (g_GskScanlines && !_bMenu)
-        {
-            Int32 y;
-            PolyTexture(NULL);
-            PolyBlend(TRUE);
-            PolyColor4f(0.0f, 0.0f, 0.0f, 0.32f);
-            for (y = 0; y < 120; ++y)
-                PolyRect(0.0f, 7.0f + (Float32)(y * 2), 256.0f, 1.0f);
-        }
+        /* The carrier dimensions and visible rows belong to the game,
+           not the UI. The backend computes an independent destination. */
+        Uint32 shade = (Uint32)(fColor * 128.0f);
+        GSK_DrawScreen(_OutTex.uVramAddr, _OutTex.uWidth, _OutTex.eFormat,
+                       _OutTex.eFilter, firstLine, lines,
+                       shade | (shade << 8) | (shade << 16) | (0x80u << 24),
+                       g_GskScanlines && !_bMenu);
 
         PolyBlend(TRUE);
     }
+
 
     if (!_bMenu)
     {

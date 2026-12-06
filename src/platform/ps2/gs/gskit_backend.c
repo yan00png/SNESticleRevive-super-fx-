@@ -18,12 +18,15 @@
 #include "gs.h"
 #include "gskit_backend.h"
 #include "gpprim.h"
+#include "screen_blit.h"
+#include "display_layout.h"
+#include "raster_trace.h"
+#include "raster_rect.h"
+#include "audio_log.h"
 
-/* Legacy logical coordinate space the entire UI was written in.
-   480i keeps the proven 640x480 framebuffer for the homebrew UI. During
-   gameplay only, the PCRTC reads a 512-pixel-wide source window and the
-   logical renderer switches to exact 2x horizontal scaling. 1080i keeps
-   its existing 640x480 source path. */
+/* Frontend coordinates retain the original 256x240 logical canvas.
+   Gameplay is drawn in a separate framebuffer rectangle, never by
+   changing the frontend transform or PCRTC at a menu transition. */
 #define GSK_LOGICAL_W   256
 #define GSK_LOGICAL_H   240
 
@@ -41,8 +44,7 @@ static GSGLOBAL *_pGsGlobal = NULL;
 static int       _gsk_initialised = 0;
 static int       _gsk_invalidate_pending = 0;
 
-/* Video mode + display offset (selectable in the Settings screen).
-   480i is the safe default and 1080i is the only alternate output. */
+/* Output mode is independent of the game viewport settings. */
 int g_GskVideoMode  = GSK_VIDMODE_480I;
 int g_GskTvStandard = GSK_TV_STANDARD_AUTO;
 int g_GskDispOffX  = 0;
@@ -56,6 +58,14 @@ static int _gsk_fb_width    = 640; /* active FB width                     */
 static int _gsk_fb_height   = 480; /* active FB height                    */
 static int _gsk_active_mode = GSK_VIDMODE_480I; /* mode the GS is in now   */
 static int _gsk_gameplay_view = 0; /* UI/game presentation selector       */
+#if SNDBG_LOG
+/* CSR.FIELD bit 13 is the hardware field sample, distinct from gsKit's
+   static Field configuration. Sample after flip; no register writes. */
+static unsigned _rasterFieldCount[2], _rasterFieldRepeat, _rasterFlipCount;
+static int _rasterPreviousField = -1;
+static int _rasterPreviousBuffer = -1;
+static unsigned _rasterBufferRepeat;
+#endif
 static int _gsk_content_region = GSK_CONTENT_UNKNOWN; /* loaded game region */
 
 /* gsKit's computed DISPLAY params, captured after gsKit_init_screen so
@@ -139,7 +149,7 @@ void GSK_Init(int width, int height,
     _pGsGlobal->Mode = (mode == GS_PAL) ? GS_MODE_PAL : GS_MODE_NTSC;
 
     /* The legacy caller still passes its old interlace argument, but the
-       backend now exposes interlaced modes only and owns this choice. */
+       backend owns the interlace/field choice. */
     (void)interlace;
     switch (g_GskVideoMode)
     {
@@ -176,18 +186,12 @@ void GSK_Init(int width, int height,
 
     case GSK_VIDMODE_480I:
     default:
-        /* Unsupported or removed saved values are normalised to 480i. PAL
-           consoles emit the same source centred in their interlaced raster. */
+        /* Restore the 1.1.1 full-height UI framebuffer. Retired test
+           IDs also resolve here without changing the saved config format. */
         g_GskVideoMode        = GSK_VIDMODE_480I;
         _pGsGlobal->Mode      = _gsk_ResolveTvMode();
         _pGsGlobal->Interlace = GS_INTERLACED;
         _pGsGlobal->Field     = GS_FIELD;
-        /* Keep the physical framebuffer at 640x480 so the homebrew UI keeps
-           its original 2.5x horizontal layout and VRAM geometry. Gameplay
-           switches presentation only: the same framebuffer is drawn at 2x
-           (512 source pixels) and PCRTC MAGH is raised so those 512 pixels
-           still occupy the exact same TV output width. This avoids a costly
-           GS/VRAM reinitialisation when entering/leaving the menu. */
         _gsk_fb_width         = 640;
         _gsk_fb_height        = 480;
         _gsk_vck              = 4;
@@ -245,8 +249,7 @@ void GSK_Init(int width, int height,
         _pGsGlobal->DW   = aspect_dw;
     }
 
-    /* Capture gsKit's computed DISPLAY params as the baseline for the
-       overscan / widescreen transform. */
+    /* Capture the fixed scanout geometry computed by gsKit. */
     _gsk_base_dw     = _pGsGlobal->DW;
     _gsk_base_dh     = _pGsGlobal->DH;
     _gsk_base_magh   = _pGsGlobal->MagH;
@@ -260,7 +263,8 @@ void GSK_Init(int width, int height,
        a boot-time GS reinitialisation. */
     _gsk_initialised = 1;
 
-    /* Apply offset + overscan + widescreen (0/off = mode baseline). */
+    /* Apply the fixed frontend/display geometry. Game options are handled
+       by the final game sprite only. */
     _GskApplyDisplay();
 
     /* PMODE / DISPLAY1 / DISPLAY2 are now left at the values that
@@ -314,151 +318,58 @@ void GSK_Init(int width, int height,
 
 }
 
-/* Map the 256x240 application canvas to the active presentation.
-   The UI retains its historical 640/256 = 2.5x horizontal transform.
-   In 480i gameplay we deliberately draw only 512 source pixels = exact 2x;
-   the PCRTC expands that 512-wide window to the same analogue/DTV width. */
+/* A fixed scanout and frontend transform for the selected output mode.
+   Game overscan/aspect/position no longer program display registers. */
 static void _GskApplyRenderTransform(void)
 {
-    float sx = (float)_gsk_fb_width / (float)GSK_LOGICAL_W;
-    float sy = (float)_gsk_fb_height / (float)GSK_LOGICAL_H;
-
-    if (_gsk_active_mode == GSK_VIDMODE_480I && _gsk_gameplay_view)
-        sx = 2.0f;
-
-    GPPrimSetTransform(sx, sy, 0.0f, 0.0f);
+    GPPrimSetTransform((float)_gsk_fb_width / GSK_LOGICAL_W,
+                       (float)_gsk_fb_height / GSK_LOGICAL_H, 0.0f, 0.0f);
 }
 
 static void _GskApplyDisplay(void)
 {
     GSGLOBAL *gs = _pGsGlobal;
-    int dw, dh, magh, startx, starty;
-
-    if (!_gsk_initialised || !gs) {
+    if (!_gsk_initialised || !gs)
         return;
-    }
-
-    dw     = _gsk_base_dw;
-    dh     = _gsk_base_dh;
-    magh   = _gsk_base_magh;
-    startx = _gsk_base_startx;
-    starty = _gsk_base_starty;
-
-    /* 480i gameplay integer-scale path.
-       NTSC and PAL SD both use the same 2560-VCK horizontal active width
-       after gsKit normalisation. Raising MAGH from 3 to 4 makes DISPLAY read
-       2560 / (4+1) = 512 framebuffer pixels instead of 640, while keeping
-       the exact same output width and leaving PAL/NTSC timing untouched. */
-    if (_gsk_active_mode == GSK_VIDMODE_480I && _gsk_gameplay_view)
-        magh = 4;
-
-    /* Native SNES/NES 240p aperture.
-       Keep the full 256x240 framebuffer untouched and narrow only the PCRTC
-       sample width during gameplay. With a 256-wide 240p framebuffer gsKit
-       normally resolves to 11 VCK/source-pixel; using 10 VCK/source-pixel
-       keeps every source column uniform while pulling the picture inside a
-       real CRT's visible aperture. The small X/Y bias follows the
-       hardware-tested presentation used by SNESticle Aurora.
-       Technique independently reimplemented for Revive; credit:
-       Vinicius Nunes (@itsveenee), SNESticle Aurora. */
-    if (_gsk_active_mode == GSK_VIDMODE_240P &&
-        _gsk_gameplay_view &&
-        g_GskOverscan == 0 &&
-        _gsk_base_magh > 0)
-    {
-        int old_magh1 = _gsk_base_magh + 1;
-        int new_magh1 = old_magh1 - 1;
-        int srcpix = _gsk_base_dw / old_magh1;
-        int new_dw = srcpix * new_magh1;
-
-        if (new_magh1 < 1)
-            new_magh1 = 1;
-
-        startx += (dw - new_dw) / 2 - (2 * new_magh1);
-        starty += 1;
-        dw = new_dw;
-        magh = new_magh1 - 1;
-    }
-
-    /* Overscan: shrink the active area and recentre (adds a border to
-       compensate TVs that crop the edges). */
-    if (g_GskOverscan > 0)
-    {
-        int sx = (_gsk_base_dw * g_GskOverscan) / 1300;
-        int sy = (_gsk_base_dh * g_GskOverscan) / 1300;
-        dw     = _gsk_base_dw - sx * 2;
-        dh     = _gsk_base_dh - sy * 2;
-        startx = _gsk_base_startx + sx;
-        starty = _gsk_base_starty + sy;
-    }
-
-    /* Widescreen is a GAMEPLAY presentation choice. Keep the homebrew UI
-       on the normal 4:3 aperture so CRT overscan cannot hide browser
-       columns/buttons (GitHub #60). The game keeps the same anamorphic
-       ~16:9 path as before. */
-    if (g_GskWidescreen && _gsk_gameplay_view)
-    {
-        int magh1  = magh + 1;
-        int srcpix = magh1 ? dw / magh1 : dw;
-        int new_magh1 = (magh1 * 4 + 1) / 3;   /* ~ x1.333 (4:3 -> 16:9) */
-        int new_dw1;
-
-        if (new_magh1 > 16) new_magh1 = 16;    /* MAGH is a 4-bit field  */
-        if (new_magh1 < 1)  new_magh1 = 1;
-        new_dw1 = new_magh1 * srcpix;
-
-        startx -= (new_dw1 - dw) / 2;          /* keep the picture centred */
-        dw   = new_dw1;
-        magh = new_magh1 - 1;
-    }
-
-    gs->DW     = dw;
-    gs->DH     = dh;
-    gs->MagH   = magh;
-    gs->MagV   = _gsk_base_magv;
-    gs->StartX = startx;
-    gs->StartY = starty;
-
-    /* Re-emit DISPLAY1/2 (also folds in the user X/Y offset). */
-    gsKit_set_display_offset(gs, g_GskDispOffX * _gsk_vck, g_GskDispOffY);
+    gs->DW = _gsk_base_dw;
+    gs->DH = _gsk_base_dh;
+    gs->MagH = _gsk_base_magh;
+    gs->MagV = _gsk_base_magv;
+    gs->StartX = _gsk_base_startx;
+    gs->StartY = gs->Interlace == GS_INTERLACED
+        ? DisplayAlignInterlacedY(_gsk_base_starty, 0) : _gsk_base_starty;
+    gsKit_set_display_offset(gs, 0, 0);
     _GskApplyRenderTransform();
+    DLog("[video-layout] mode=%d interlace=%d field=%d fb=%dx%d display=%dx%d mag=%d/%d start=%d/%d ui=fixed",
+         _gsk_active_mode, gs->Interlace, gs->Field, gs->Width, gs->Height,
+         gs->DW, gs->DH, gs->MagH, gs->MagV, gs->StartX, gs->StartY);
 }
 
 void GSK_SetGameplayViewport(int on)
 {
     int new_state = on ? 1 : 0;
-
     if (_gsk_gameplay_view == new_state)
         return;
-
     _gsk_gameplay_view = new_state;
-
-    /* Gameplay/UI presentation can differ in every mode when widescreen is
-       enabled. 480i also switches its 512-source integer window and 240p its
-       CRT aperture; 1080i only needs the widescreen state change. */
-    if (_gsk_initialised)
-        _GskApplyDisplay();
+    DLog("[video-viewport] game=%d scanout and frontend unchanged", new_state);
 }
 
 void GSK_SetDisplayOffset(int x, int y)
 {
     g_GskDispOffX = x;
     g_GskDispOffY = y;
-    _GskApplyDisplay();
 }
 
 void GSK_SetOverscan(int percent)
 {
-    if (percent < 0)   percent = 0;
+    if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
     g_GskOverscan = percent;
-    _GskApplyDisplay();
 }
 
 void GSK_SetWidescreen(int on)
 {
     g_GskWidescreen = on ? 1 : 0;
-    _GskApplyDisplay();
 }
 
 void GSK_SetContentRegion(int region)
@@ -556,6 +467,31 @@ void GSK_SyncFlip(void)
     }
 
     gsKit_sync_flip(_pGsGlobal);
+#if SNDBG_LOG
+    if (_gsk_gameplay_view && _pGsGlobal->Interlace == GS_INTERLACED)
+    {
+        unsigned field = (unsigned)((*(volatile u64 *)0x12001000u >> 13) & 1u);
+        int buffer = _pGsGlobal->ActiveBuffer & 1;
+        ++_rasterFieldCount[field];
+        ++_rasterFlipCount;
+        if (_rasterPreviousField == (int)field) ++_rasterFieldRepeat;
+        if (_rasterPreviousBuffer == buffer) ++_rasterBufferRepeat;
+        _rasterPreviousField = (int)field;
+        _rasterPreviousBuffer = buffer;
+    }
+    else
+    {
+        _rasterPreviousField = _rasterPreviousBuffer = -1;
+    }
+#endif
+}
+
+static ScreenBlitRect _GskScreenRect(GSGLOBAL *gs, unsigned width, unsigned first, unsigned lines)
+{
+    GameViewport v = DisplayGameViewport(gs->Width, gs->Height, g_GskOverscan,
+                            g_GskWidescreen, g_GskDispOffX, g_GskDispOffY,
+                            _gsk_vck, gs->MagH + 1, gs->Interlace == GS_INTERLACED);
+    return ScreenBlitGeometryViewport(v.x, v.y, v.width, v.height, width, first, lines);
 }
 
 void GSK_ResetFrame(void)
@@ -569,7 +505,7 @@ void GSK_ResetFrame(void)
 
     gs = _pGsGlobal;
 
-    /* Allocate a four-register A+D GIF tag in gsKit's heap.  The
+    /* Allocate a five-register A+D GIF tag in gsKit's heap.  The
        queue will dispatch it before any subsequent prim, so FRAME_1,
        XYOFFSET_1, ALPHA_1 and COLCLAMP are all refreshed before
        drawing actually happens.
@@ -616,12 +552,12 @@ void GSK_ResetFrame(void)
        in those regions while BG1-only pixels (the borders) stay
        intact.  Restoring it per-frame here matches the cadence of
        the FRAME / XYOFFSET / ALPHA restores. */
-    p_data = (u64 *)gsKit_heap_alloc(gs, 4, 64, GIF_AD);
+    p_data = (u64 *)gsKit_heap_alloc(gs, 5, 80, GIF_AD);
     if (!p_data) {
         return;
     }
 
-    *p_data++ = GIF_TAG_AD(4);
+    *p_data++ = GIF_TAG_AD(5);
     *p_data++ = GIF_AD;
     *p_data++ = GS_SETREG_FRAME_1(
         gs->ScreenBuffer[gs->ActiveBuffer & 1] / 8192,
@@ -639,12 +575,56 @@ void GSK_ResetFrame(void)
     *p_data++ = (u64)1;
     *p_data++ = (u64)GS_REG_COLCLAMP;
 
+    *p_data++ = GS_GetScissorReg();
+    *p_data++ = GS_REG_SCISSOR_1;
+
     /* Clear the complete PHYSICAL framebuffer, not only the transformed
        256x240 canvas, so overscan borders never retain stale pixels. */
     {
         u8 previous_alpha = gs->PrimAlphaEnable;
         gs->PrimAlphaEnable = GS_SETTING_OFF;
         gsKit_clear(gs, 0);
+        gs->PrimAlphaEnable = previous_alpha;
+    }
+}
+
+void GSK_DrawScreen(Uint32 tbp, Uint32 width, Uint32 psm, int linear,
+                    Uint32 firstLine, Uint32 lines, Uint32 rgba, int scanlines)
+{
+    GSGLOBAL *gs = _pGsGlobal;
+    u64 *p;
+    ScreenBlitRect r;
+
+    if (!_gsk_initialised || !gs || !lines || lines > 240 ||
+        firstLine > 256 - lines || (width != 256 && width != 512))
+        return;
+    r = _GskScreenRect(gs, width, firstLine, lines);
+    /* Preserve the gsKit filter bookkeeping for subsequent UI primitives.
+       TEX0/UV/XYZ are emitted directly so the exclusive UV endpoint is
+       never shortened by a generic texture helper. Region clamp prevents
+       filtering from mixing unused rows or the opposite texture edge. */
+    gsKit_set_texfilter(gs, linear ? GS_FILTER_LINEAR : GS_FILTER_NEAREST);
+    p = (u64 *)gsKit_heap_alloc(gs, SCREEN_BLIT_REGS, SCREEN_BLIT_REGS * 16, GIF_AD);
+    if (!p)
+        return;
+    *p++ = GIF_TAG_AD(SCREEN_BLIT_REGS);
+    *p++ = GIF_AD;
+    ScreenBlitRegisters(p, &r, gs->OffsetX, gs->OffsetY, tbp, width,
+                        psm, linear, firstLine, lines, rgba);
+    _gsk_invalidate_pending = 0;
+
+    if (scanlines)
+    {
+        u8 previous_alpha = gs->PrimAlphaEnable;
+        gs->PrimAlphaEnable = GS_SETTING_ON;
+        for (unsigned y = 0; y < lines; y += 2)
+        {
+            int y0 = r.y + (int)(y * r.height / lines);
+            int y1 = r.y + (int)((y + 1) * r.height / lines);
+            if (y1 > y0)
+                gsKit_prim_sprite(gs, r.x, y0, r.x + r.width, y1,
+                                  10, 0x3f80000029000000ULL);
+        }
         gs->PrimAlphaEnable = previous_alpha;
     }
 }
@@ -690,3 +670,71 @@ void *GSK_AsUncached(void *ptr)
 
     return (void *)(addr | 0x20000000);
 }
+
+#if SNDBG_LOG
+static RasterTrace _raster;
+static unsigned _rasterSerial, _rasterReported, _rasterLastMissing, _rasterLastDuplicate, _rasterLastInvalid;
+static unsigned _rasterLastLines;
+static unsigned _rasterLastLog;
+static int _rasterLayoutValid;
+static int _rasterLastGeometry[14];
+static unsigned _rasterWindowFrames, _rasterWindowBad, _rasterWindowMaxMissing, _rasterWindowMaxDuplicate;
+static int _rasterWindowFirstMissing = -1;
+
+void GSK_RasterBegin(void) { RasterTraceReset(&_raster); }
+void GSK_RasterSubmit(int first, unsigned count, unsigned kind)
+{ RasterTraceMark(&_raster, first, count, kind); }
+void GSK_RasterEnd(void) { ++_rasterSerial; }
+void GSK_RasterReport(unsigned first, unsigned count)
+{
+    GSGLOBAL *gs = _pGsGlobal;
+    if (!gs || _rasterReported == _rasterSerial || !count || first >= 256 || count > 256-first) return;
+    _rasterReported = _rasterSerial;
+    RasterCoverage c = RasterTraceCoverage(&_raster, first, count);
+    ++_rasterWindowFrames;
+    if (c.missing || c.duplicate || _raster.invalid) ++_rasterWindowBad;
+    if (c.missing > _rasterWindowMaxMissing) {
+        _rasterWindowMaxMissing = c.missing;
+        _rasterWindowFirstMissing = c.firstMissing;
+    }
+    if (c.duplicate > _rasterWindowMaxDuplicate) _rasterWindowMaxDuplicate = c.duplicate;
+    int changed = c.missing != _rasterLastMissing || c.duplicate != _rasterLastDuplicate ||
+        _raster.invalid != _rasterLastInvalid || count != _rasterLastLines;
+    if (!_rasterLastLog || _rasterSerial % 120 == 0 ||
+        (changed && _rasterSerial - _rasterLastLog >= 15))
+    {
+        ScreenBlitRect r = _GskScreenRect(gs, 256, first, count);
+        _rasterLastLog = _rasterSerial;
+        DLog("[raster] frame=%u mode=%d producer=%d visible=%u+%u missing=%u first=%d dup=%u first=%d invalid=%u",
+             _rasterSerial, 2, 2, first, count, c.missing, c.firstMissing,
+             c.duplicate, c.firstDuplicate, _raster.invalid);
+        DLog("[raster-gif] submits math/direct/raw/black=%u/%u/%u/%u rows=%u/%u/%u/%u",
+            _raster.submits[0], _raster.submits[1], _raster.submits[2], _raster.submits[3],
+            _raster.rows[0], _raster.rows[1], _raster.rows[2], _raster.rows[3]);
+        int geometry[14] = {gs->Width, gs->Height, gs->Field, gs->Interlace,
+            r.x, r.y, r.width, r.height, (int)r.u0, (int)r.v0, (int)r.u1, (int)r.v1,
+            g_GskTextureFilter, _gsk_active_mode};
+        if (!_rasterLayoutValid || memcmp(geometry, _rasterLastGeometry, sizeof geometry))
+        {
+            DLog("[raster-fit] fb=%dx%d field-mode=%d int=%d rect=%d,%d %dx%d uv=%u,%u-%u,%u filter=%d",
+                gs->Width, gs->Height, gs->Field, gs->Interlace,
+                r.x,r.y,r.width,r.height,r.u0,r.v0,r.u1,r.v1,g_GskTextureFilter);
+            memcpy(_rasterLastGeometry, geometry, sizeof geometry);
+            _rasterLayoutValid = 1;
+        }
+        DLog("[raster-flip] flips=%u field0/1=%u/%u repeated-field=%u repeated-buffer=%u drawbuf=%d",
+            _rasterFlipCount, _rasterFieldCount[0], _rasterFieldCount[1],
+            _rasterFieldRepeat, _rasterBufferRepeat, gs->ActiveBuffer);
+        _rasterFlipCount = _rasterFieldCount[0] = _rasterFieldCount[1] = 0;
+        _rasterFieldRepeat = _rasterBufferRepeat = 0;
+        DLog("[raster-window] frames=%u bad=%u max-missing=%u first=%d max-dup=%u",
+             _rasterWindowFrames, _rasterWindowBad, _rasterWindowMaxMissing,
+             _rasterWindowFirstMissing, _rasterWindowMaxDuplicate);
+        _rasterWindowFrames = _rasterWindowBad = _rasterWindowMaxMissing = _rasterWindowMaxDuplicate = 0;
+        _rasterWindowFirstMissing = -1;
+        _rasterLastMissing=c.missing; _rasterLastDuplicate=c.duplicate; _rasterLastInvalid=_raster.invalid;
+        _rasterLastLines=count;
+    }
+}
+
+#endif

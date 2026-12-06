@@ -32,6 +32,12 @@
 #ifndef SNPPU_BG_CHR_CACHE
 #define SNPPU_BG_CHR_CACHE 1
 #endif
+#ifndef SNPPU_BG_CACHE_OPT
+#define SNPPU_BG_CACHE_OPT 1
+#endif
+#ifndef SNPPU_BG_CACHE_MODE2_NORMAL
+#define SNPPU_BG_CACHE_MODE2_NORMAL 1
+#endif
 #ifndef SNPPU_BG_CACHE_MODE1
 #define SNPPU_BG_CACHE_MODE1 1
 #endif
@@ -73,11 +79,20 @@ _INLINE Uint32 SnesDbgHUDHitPct(Uint32 hit, Uint32 miss)
 
 /* Contrato estavel consumido por scripts e comparacoes entre jogos. */
 #define SNDBG_SCHEMA             "snesdiag-v1"
+/* Real-target SIO reporting is synchronous and itself misses VBlank.
+   Preserve the 30-frame host ROM-lab fixtures, but report every two seconds
+   on PS2; manual/event captures remain available. */
+#ifndef SNDBG_FRAME_PERIOD
+#if CODE_PLATFORM == CODE_PS2
+#define SNDBG_FRAME_PERIOD       120u
+#else
 #define SNDBG_FRAME_PERIOD       30u
+#endif
+#endif
 #define SNDBG_EE_COUNT_HZ        PROFCTR_COUNT_HZ
 #define SNDBG_SLOW_PERCENT       105u
-#define SNDBG_CAPTURE_COOLDOWN   15u
-#define SNDBG_AUTO_CAPTURE_PERIOD SNDBG_FRAME_PERIOD
+#define SNDBG_CAPTURE_COOLDOWN   360u
+#define SNDBG_AUTO_CAPTURE_PERIOD 600u
 
 /* Razoes combinaveis para a proxima captura profunda. */
 #define SNDBG_CAPTURE_MANUAL     0x0001u
@@ -208,6 +223,7 @@ extern Uint32 g_DbgDMAStarts;
 extern Uint32 g_DbgDMAReadBytes;
 extern Uint32 g_DbgDMAOAMBytes;
 extern Uint32 g_DbgDMAVRAMBytes;
+extern Uint32 g_DbgMDMAZeroCopyBytes;
 extern Uint32 g_DbgDMACGRAMBytes;
 extern Uint32 g_DbgDMAOtherBytes;
 extern Uint32 g_DbgDMAWraps;
@@ -215,6 +231,11 @@ extern Uint32 g_DbgDMAMaxBytes;
 extern Uint32 g_DbgDMAModes[8];
 extern Uint32 g_DbgHDMAScrollBytes;
 extern Uint32 g_DbgHDMACGRAMBytes;
+extern Uint32 g_DbgHDMACGRAMFastBytes;
+extern Uint32 g_DbgHDMACGADDFastBytes;
+extern Uint32 g_DbgHDMAGroupBytes;
+extern Uint32 g_DbgHDMAScrollDirectBytes;
+extern Uint32 g_DbgHDMAPairedWrites;
 extern Uint32 g_DbgHDMAWindowColorBytes;
 extern Uint32 g_DbgHDMAOtherBytes;
 extern Uint32 g_DbgPPUQueuedWrites;
@@ -234,6 +255,8 @@ extern Uint32 g_DbgBGChrCacheMisses;
 extern Uint32 g_DbgBGChrCacheBypasses;
 extern Uint32 g_DbgBGChrCacheInvalidations;
 extern Uint32 g_DbgBGLineCacheHits;
+extern Uint32 g_DbgOptMapHits, g_DbgOptMapBypass;
+extern Uint32 g_DbgMode2Cache[2][4]; // normal/OPT: hit, store, adaptive skip, unsupported
 extern Uint32 g_DbgBGLineCacheMisses;
 extern Uint32 g_DbgBGLineCacheScrolls;
 extern Uint32 g_DbgBGLineCacheBypasses;

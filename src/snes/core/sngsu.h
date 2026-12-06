@@ -1,7 +1,9 @@
 /*
  * Copyright (c) 1997-2004-2022 Icer Addis
  * Re-Worked By ReyFxck, Claude Aí, ChatGPT
- * Declares the sngsu interface for the SNES emulation core.
+ *
+ * Description:
+ *   Declares the sngsu interface for the SNES emulation core.
  */
 
 /*
@@ -27,6 +29,10 @@
  */
 #ifndef _SNGSU_H
 #define _SNGSU_H
+#define SNGSU_LAZY_ZS 1
+#ifndef SNGSU_CACHED_BLOCKS
+#define SNGSU_CACHED_BLOCKS 1
+#endif
 
 #include "types.h"
 #include "sndbglog.h"
@@ -49,6 +55,27 @@ struct SNGSUDiagT
     Uint32 Branches;
     Uint32 BranchesTaken;
     Uint32 Jumps;
+};
+#endif
+
+#if SNDBG_DEEP
+// Inclusive host-cycle samples. Calls are exact; ticks cover only samples.
+enum SNGSUProfileStage
+{
+    GSU_PROF_ALU, GSU_PROF_FLOW, GSU_PROF_RAM_OP, GSU_PROF_ROM_OP,
+    GSU_PROF_PIXEL_OP, GSU_PROF_OTHER_OP, GSU_PROF_CACHE_SLOW,
+    GSU_PROF_EVENT, GSU_PROF_PIXEL_FLUSH, GSU_PROF_WORD_STORE,
+    GSU_PROF_BLOCK, GSU_PROF_COUNT
+};
+struct SNGSUProfileBucket
+{
+    Uint32 calls, samples;
+    Uint64 ticks;
+};
+struct SNGSUProfile
+{
+    SNGSUProfileBucket stage[GSU_PROF_COUNT];
+    Uint32 opcode[256];
 };
 #endif
 
@@ -77,17 +104,72 @@ public:
     // execucao do GSU esses acessos devolvem open-bus aproximado.
     Bool  SnesCanAccessRom() const;           // RON bit do SCMR
     Bool  SnesCanAccessRam() const;           // RAN bit do SCMR
+    // Drena escritas GSU pendentes antes de o S-CPU observar a Game Pak RAM.
+    void  SyncSharedRam();
 
-    // Executa o GSU por ~nClocks ciclos enquanto GO=1.
-    void  Run(Int32 nClocks);
-
-    // Orcamento aproximado por scanline usado pelo scheduler do SNES.
-    // O core ainda conta instrucoes (nao clocks individuais).
-    Int32 GetLineInstructionBudget() const { return (m_CLSR & 1) ? 960 : 384; }
+    // Executa o GSU por quantidade de instrucoes (harness legado).
+    void  Run(Int32 nInstructions);
+    void  RunCycles(Int32 nClocks); // scheduler host-side em clocks GSU
+    // Advance complete GO poll loops, stopping at the first CPU opcode
+    // boundary that observes STOP. Returns retired CPU opcodes (1..3*loops).
+    Int32 RunGoPollBatch(Int32 loops, Int32 load, Int32 alu, Int32 branch);
+    // Span may start at any of the three opcodes and end at any boundary.
+    // Optional precomputed master span from the scheduler (same boundaries).
+    Int32 RunGoPollSpan(Int32 count, Int32 first, Int32 load, Int32 alu, Int32 branch,
+                        Int32 knownMasterSpan = -1);
+    // Inline the master-clock conversion at the CPU synchronization boundary.
+    void RunMasterCycles(Int32 clocks)
+    {
+        if (clocks <= 0) return;
+        const Uint8 speed = m_CLSR & 1;
+        if (speed != m_LastClockSelect)
+        {
+            m_MasterClockRemainder = 0;
+            m_LastClockSelect = speed;
+        }
+        if (!speed)
+        {
+            const Uint32 total = (Uint32)clocks + m_MasterClockRemainder;
+            m_MasterClockRemainder = (Uint8)(total & 1);
+            clocks = (Int32)(total >> 1);
+        }
+        if (clocks > 0)
+        {
+            // Budget debt from a previous instruction is paid before the
+            // next instruction can begin. No event advances during debt.
+            const Int32 budget = m_nCycleBudget + clocks;
+            if (budget <= 0) m_nCycleBudget = budget;
+            else if (!m_bGo && !(m_RomDelay | m_RamDelay)) {
+                // Idle, with no pending bus event: exactly the same accounting
+                // as AdvanceClocks(budget), without an out-of-line call.
+                m_LastStepClocks += budget;
+                m_nCycleBudget = 0;
+            } else RunCycles(clocks);
+        }
+    }
 
     Bool  IsRunning() const { return m_bGo; }
     // IRQ pendente para o SNES (set on STOP, a menos que mascarado em CFGR).
     Bool  IrqPending() const { return m_bIrq; }
+
+    // Side-effect-free diagnostic snapshot. Never read SFR high to inspect IRQ.
+    Uint16 GetStatus() const { return (Uint16)(ReadStatusLow() | (SfrHigh() << 8)); }
+    // $3030 has no read side effects. Native GO poll tails can expose
+    // the exact SFR directly without re-decoding a general MMIO address.
+    Uint8 ReadStatusLow() const
+    {
+        return (Uint8)((FlagZ() ? 0x02 : 0) | (m_bCY ? 0x04 : 0) |
+                       (FlagS() ? 0x08 : 0) | (m_bOV ? 0x10 : 0) |
+                       (m_bGo ? 0x20 : 0) | (m_bRomRead ? 0x40 : 0));
+    }
+    Uint8 GetProgramBank() const { return m_PBR; }
+    Uint8 GetRomBank() const { return m_ROMBR; }
+    Uint8 GetRamBank() const { return m_RAMBR; }
+    Uint8 GetScreenMode() const { return m_SCMR; }
+    Uint8 GetClockSelect() const { return m_CLSR; }
+    Uint8 GetConfig() const { return m_CFGR; }
+    Uint16 GetCacheBase() const { return m_CBR; }
+    Uint8 GetPipeline() const { return m_Pipeline; }
 
     // --- helpers expostos para o harness de teste host-side ---
     Uint16 GetReg(Int32 i) const { return m_R[i & 15]; }
@@ -96,6 +178,53 @@ public:
 #if SNDBG_LOG
     const SNGSUDiagT &GetDiag() const { return m_Diag; }
     void ClearDiagWindow();
+    // Diagnostic-only observation of the *next* fetch, not a cache access.
+    Bool SampleNextCacheHit() const
+    {
+        const Uint16 offset = (Uint16)(m_R[15] - m_CBR);
+        return offset < 512 && (m_CacheValid & (1u << (offset >> 4)));
+    }
+    // Caller has already checked SampleNextCacheHit().
+    Bool SampleNextOutsideCache() const { return (Uint16)(m_R[15] - m_CBR) >= 512; }
+    Uint8 SampleNextCachedByte() const { return m_Cache[(Uint16)(m_R[15] - m_CBR)]; }
+#if SNDBG_DEEP
+    const SNGSUProfile &GetProfile() const { return m_Profile; }
+#endif
+    // Read-only diagnostics for the next cache line and loop target.
+    Uint16 SampleLoopDistance() const { return (Uint16)(m_R[15] - m_R[13]); }
+    // Validated physical trace bytes; never read ROM/RAM or fill cache.
+    Uint8 SampleLoopTrace(Uint8 *bytes) const
+    {
+        if (m_Pipeline != 0xd1 && m_Pipeline != 0x3c) return 0;
+        const Uint16 anchor = (Uint16)(m_R[15] - 1 - m_R[13]);
+        const Uint32 branch = (Uint32)anchor + (m_Pipeline == 0xd1);
+        if (branch > 6) return 0;
+        const Uint32 width = branch + 2;
+        const Uint32 off = (Uint16)(m_R[13] - m_CBR);
+        if (off >= 512 || off + width > 512) return 0;
+        const Uint32 mask = (1u << (off >> 4)) | (1u << ((off + width - 1) >> 4));
+        if ((m_CacheValid & mask) != mask || m_Cache[off + anchor] != m_Pipeline ||
+            m_Cache[off + branch] != 0x3c) return 0;
+        for (Uint32 i = 0; i < width; ++i) bytes[i] = m_Cache[off + i];
+        return (Uint8)width;
+    }
+    Uint32 BlockInstructions() const { return m_BlockInstructions; }
+    Uint32 BlockRuns() const { return m_BlockRuns; }
+    Uint32 WideBlockInstructions() const { return m_WideBlockInstructions; }
+    Uint32 WideBlockRuns() const { return m_WideBlockRuns; }
+    Uint32 StoreBlockInstructions() const { return m_StoreBlockInstructions; }
+    Uint32 StoreBlockRuns() const { return m_StoreBlockRuns; }
+    Uint32 ExactStoreInstructions() const { return m_ExactStoreInstructions; }
+    Uint32 ExactStoreRuns() const { return m_ExactStoreRuns; }
+    Uint32 PlotBlockInstructions() const { return m_PlotBlockInstructions; }
+    Uint32 PlotBlockRuns() const { return m_PlotBlockRuns; }
+    Uint32 FusedInstructions() const { return m_FusedInstructions; }
+    Uint32 FusedSlowFetches() const { return m_FusedSlowFetches; }
+    Uint32 OutsideFetches() const { return m_OutsideFetches; }
+    Uint32 LineFills() const { return m_LineFills; }
+    Uint32 WindowInstructions() const { return m_DiagRetiredBase + m_Runaway; }
+    Bool SampleRomPending() const { return m_RomDelay > 0; }
+    Bool SampleRamPending() const { return m_RamDelay > 0; }
 #endif
 
 private:
@@ -103,16 +232,27 @@ private:
     Uint16 m_R[16];          // R0-R15 (R15 = PC)
 
     // flags do SFR
-    Bool   m_bZ, m_bCY, m_bS, m_bOV;   // bits 1-4
+    // Low 16 bits encode zero, sign bit encodes S independently.
+    // Normal word/byte ALU results need only one sign-extended store.
+    Int32  m_ZS;
+    Bool   m_bCY, m_bOV;
+    Bool   FlagZ() const { return (Uint16)m_ZS == 0; }
+    Bool   FlagS() const { return m_ZS < 0; }
+    void   WriteZS(Bool z, Bool sign)
+    {
+        m_ZS = (sign ? (-2147483647 - 1) : 0) | (z ? 0 : 1);
+    }
     Bool   m_bGo;                      // bit 5 (rodando)
     Bool   m_bRomRead;                 // bit 6 (lendo ROM via R14)
-    Bool   m_bAlt1, m_bAlt2;           // bits 8-9 (prefixos)
     Bool   m_bIL, m_bIH;               // bits 10-11 (internos)
-    Bool   m_bB;                       // bit 12 (prefixo WITH)
     Bool   m_bIrq;                     // bit 15
 
-    // prefixo source/dest (resetam para R0 apos op nao-prefixo)
-    Uint8  m_Sreg, m_Dreg;
+    // Group reset-together prefix bytes for a single aligned EE word
+    // store plus the WITH latch. No change to the emulated SFR encoding.
+    alignas(4) Uint8 m_Sreg;
+    Uint8  m_Dreg;
+    Bool   m_bAlt1, m_bAlt2;           // bits 8-9 (prefixos)
+    Bool   m_bB;                       // bit 12 (prefixo WITH)
 
     // bancos / config
     Uint8  m_PBR;            // program bank
@@ -129,6 +269,20 @@ private:
     // buffers de prefetch/IO
     Uint8  m_RomBuffer;      // byte pre-lido de ROM[ROMBR:R14]
     Bool   m_RomBufValid;
+    Uint8  m_RomPendingBank;
+    Uint16 m_RomPendingAddr;
+    Int32  m_RomDelay;       // clocks restantes no prefetch disparado por R14
+    // Buffer de escrita de Game Pak RAM: uma escrita pendente pode concluir
+    // enquanto o GSU executa instrucoes seguintes, inclusive apos STOP.
+    Bool   m_RamBufValid;
+    Uint32 m_RamPendingAddr;
+    Uint8  m_RamPendingData;
+    Int32  m_RamDelay;
+    Int32  m_PipelineFetchClocks; // custo do byte atualmente no pipeline
+    Int32  m_LastStepClocks; // clocks consumidos pela instrucao atual
+    Int32  m_nCycleBudget;   // saldo temporal; negativo preserva overshoot entre sincronizacoes
+    Uint8  m_LastClockSelect; // CLSR usado na ultima conversao de clocks mestres
+    Uint8  m_MasterClockRemainder; // meio ciclo pendente no modo GSU lento
 
     // One-shot long-job diagnostic. Execution is bounded by Run's slice,
     // so this counter never forces STOP or an emulated interrupt.
@@ -141,11 +295,11 @@ private:
 
     // Pipeline real de 1 byte do GSU. R15 aponta para o proximo byte a ser
     // prebuscado; m_Pipeline guarda o byte que sera executado agora. Escrever
-    // R15 marca o PC como modificado para impedir o incremento automatico ao
-    // fim da instrucao. Este modelo reproduz inclusive delay slots partidos
+    // R15 aplica um bias interno de -1 antes do incremento de aposentadoria
+    // da instrucao. Este modelo reproduz inclusive delay slots partidos
     // (opcode na origem e operandos no destino do salto).
     Uint8  m_Pipeline;
-    Bool   m_PCModified;
+    Bool   m_PCModified; // retained for state layout; always false at retirement
 
     // ultimo endereco de RAM acessado (para SBK)
     Uint16 m_LastRamAddr;
@@ -168,6 +322,38 @@ private:
     // memoria do cartucho (nao e' nossa)
     Uint8 *m_pRom;  Uint32 m_uRomSize;  Uint32 m_uRomMask;
     Uint8 *m_pRam;  Uint32 m_uRamSize;  Uint32 m_uRamMask;
+    // Derived host bindings, rebuilt only when cartridge memory changes.
+    // Not part of emulated state; no serialized pointers.
+    Uint8 *m_pRamFast;
+    const Uint8 *m_pRomFast;
+    // Derived ROM bank bindings. Rebuilt by SetMemory; logical bank
+    // address masks retain LoROM/HiROM and tiny power-of-two mirrors.
+    struct FastRomBank { const Uint8 *base; Uint32 mask; };
+    FastRomBank m_FastRomBank[96];
+#if SNGSU_CACHED_BLOCKS
+    // Host-only cached trace metadata; byte key is checked on every use.
+    struct CachedTrace {
+        Uint64 bytes;
+        Uint8 ordered[8];
+        Uint8 width, anchor, kind, lastFlag;
+    };
+    CachedTrace m_TraceDecode[16];
+#endif
+#if SNDBG_LOG
+    // Accumulates completed jobs, with a window-relative bias. Updated
+    // only on GO start and report; not in the instruction/slice hotpath.
+    Uint32 m_DiagRetiredBase;
+    Uint32 m_BlockInstructions, m_BlockRuns;
+    Uint32 m_WideBlockInstructions, m_WideBlockRuns;
+    Uint32 m_StoreBlockInstructions, m_StoreBlockRuns;
+    Uint32 m_ExactStoreInstructions, m_ExactStoreRuns;
+    Uint32 m_PlotBlockInstructions, m_PlotBlockRuns;
+    Uint32 m_FusedInstructions, m_FusedSlowFetches;
+    Uint32 m_OutsideFetches, m_LineFills;
+#if SNDBG_DEEP
+    SNGSUProfile m_Profile;
+#endif
+#endif
 
     // ---- helpers internos ----
     Uint8  SfrLow()  const;
@@ -176,13 +362,30 @@ private:
 
     Uint32 RomOffset(Uint8 uBank, Uint16 uAddr) const;  // GSU addr -> offset linear
     Uint8  RawCodeRead(Uint16 uAddr) const;             // sem passar pelo code-cache
-    Uint8  CodeRead(Uint16 uAddr);                       // le opcode/cache sem mover R15
+    template <bool fused = false> Uint8 CodeRead(Uint16 uAddr, Int32 &nFetchClocks);  // le opcode/cache e informa custo
+    Uint8  CodeReadSlow(Uint16 pc, Uint16 offset, Int32 &nFetchClocks);
+    Uint16 PipeWord();                                  // two cached operand bytes
     Uint8  Pipe();                                       // consome byte do pipeline
-    Uint8  RomReadByte(Uint8 uBank, Uint16 uAddr) const; // barramento PBR/ROMBR
+    void   AdvanceClocks(Int32 nClocks);                // conclui eventos temporizados
+    void   AdvancePendingClocks(Int32 nClocks);
+    void   AdvanceFetchEvents(Int32 nClocks);
+    void   SyncRomBuffer();                             // espera o prefetch pendente
+    void   SyncRamBuffer();                             // espera a escrita pendente
+    Uint8  RamBufferRead(Uint32 uAddr);                 // leitura apos drenar escrita
+    void   RamBufferWrite(Uint32 uAddr, Uint8 v);       // enfileira uma escrita
+    Uint8 FastRomRead(Uint8 bank, Uint16 addr) const
+    {
+        const FastRomBank &map = m_FastRomBank[bank];
+        return map.base[addr & map.mask];
+    }
+    Uint8  RomReadByte(Uint8 uBank, Uint16 uAddr) const; // ROMBR: somente bancos Game Pak ROM
+    Bool IsProgramRamBank() const { return m_VCR == 0x01 ? (m_PBR >= 0x60 && m_PBR <= 0x7D) : (m_PBR == 0x70 || m_PBR == 0x71); }
+    Uint8  ProgramReadByte(Uint16 uAddr) const;          // PBR: ROM ou RAM conforme revisao do chip
     Uint8  RamReadByte(Uint32 uAddr) const;
     void   RamWriteByte(Uint32 uAddr, Uint8 v);
     Uint32 RamLinear(Uint16 uAddr) const;     // RAMBR:addr -> offset linear
-    Uint16 RamReadWord(Uint16 uAddr) const;   // com swap em endereco impar
+    Uint16 RamReadWordReady(Uint16 uAddr);   // caller drained write buffer
+    Uint16 RamReadWord(Uint16 uAddr);        // com swap em endereco impar; drena writes pendentes
     void   RamWriteWord(Uint16 uAddr, Uint16 v);
 
     void   ResetPrefix();    // Sreg=Dreg=0, alt1=alt2=b=0 (apos op normal)
@@ -194,15 +397,26 @@ private:
     // graficos
     Int32  ScreenBpp() const;                 // 2, 4 ou 8 (de SCMR.MD)
     Uint32 PixelTileNo(Uint8 x, Uint8 y) const;
-    Uint32 PixelRowAddr(Uint8 x, Uint8 y) const;
+    Uint32 PixelRowAddr(Uint8 x, Uint8 y, Int32 bpp) const;
     void   PixFlush(Int32 nCache);            // descarrega um cache para a RAM
     void   PixFlushAll();                     // RPIX espera os dois caches
     void   PixMovePrimaryToSecondary();
+    Uint32 PlotInterior(Uint32 maxPairs);
     void   Plot();                            // PLOT: desenha COLOR em (R1,R2)
     Uint16 Rpix();                            // RPIX: flush + le pixel (R1,R2)
     void   ColorWrite(Uint8 src);             // pipeline COLOR/GETC (POR.2/.3)
 
-    void   Step();           // executa uma instrucao
+    Int32  RunActiveCycles(Int32 remaining);
+    Int32  TryCachedBlocks(Int32 remaining);
+    Int32  RunCachedLoop(Int32 remaining);
+    Int32  RunExactCachedKernel(Int32 remaining);
+    Int32  RunRepeatedStoreKernel(Int32 remaining, Uint32 clock, Uint8 reg, Bool slotFirst);
+    Int32  RunExactStoreKernel(Int32 remaining, Uint32 anchor, Uint32 clock);
+    Int32  RunExactPlotKernel(Int32 remaining, Uint32 clock, Bool slotFirst);
+    Int32  RunCachedWideLoop(Int32 remaining);
+    Int32  RunCachedStoreLoop(Int32 remaining, const Uint8 *code, Uint32 width, Uint32 clock);
+    Bool   TryPairFetch(Int32 &remaining, Uint16 pc);
+    Bool   Step(Int32 &remaining);           // executes one or more clock-bounded opcodes; false only on STOP
 };
 
 #endif

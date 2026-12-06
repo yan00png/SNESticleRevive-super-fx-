@@ -28,7 +28,9 @@ extern "C" {
 #include "snspc_c.h"
 }
 #include "snppucolor.h"
+#include "sndbglog.h"
 #include "snppurender.h"
+#include "snppuoptcache.h"
 #include "snstate.h"
 
 #include "input_movie.h"
@@ -52,6 +54,10 @@ extern "C" void DLog(const char *format, ...)
 extern Bool g_RomLabSCPUPollFastPath;
 extern Uint64 g_RomLabSCPUPollSkipped;
 extern Uint64 g_RomLabSCPUPollExecuted;
+
+extern Bool SnesPPUCheckOffset8Row();
+extern Bool g_RomLabOptCache;
+extern Uint32 g_RomLabOptHits, g_RomLabOptStores, g_RomLabNormalMode2Hits, g_RomLabOptMapHits, g_RomLabOptMapBypass;
 
 namespace {
 
@@ -1290,6 +1296,221 @@ static bool CheckBGScrollRendering()
     return true;
 }
 
+/* Exact mapped-source versus trapped-source DMA: the latter always takes
+   the old staging-buffer route. Test page/bank wraps, odd tails and
+   split budgets; compare every intermediate channel/PPU/CPU state. */
+static Uint8 ReadDMATestSource(SNCpuT *cpu, Uint32 addr)
+{
+    return ((const Uint8 *)cpu->pUserData)[(Uint16)addr];
+}
+static bool CheckMappedVRAMDMA()
+{
+    unsigned cases=0;
+    std::vector<Uint8> source(65536);
+    for (unsigned i=0;i<source.size();++i) source[i]=(Uint8)(i*73u+(i>>8)*19u+7);
+    for (unsigned from : {0x0100u,0x0101u,0x1ffdu,0x1fffu,0xfffdu,0xffffu})
+    for (unsigned count : {1u,2u,3u,31u,64u,257u,518u})
+    for (unsigned vmain : {0u,0x80u,0x84u,0x81u})
+    for (unsigned budget : {48u,1364u,8192u})
+    {
+        SNCpuT cpus[2]; SnesPPU ppus[2]; SnesDMAC dmas[2];
+        auto renders=std::make_unique<SnesPPURender[]>(2);
+        for (unsigned side=0;side<2;++side)
+        {
+            SNCPUNew(&cpus[side]); cpus[side].pUserData=source.data();
+            if (!side) SNCPUSetBank(&cpus[side],0x7e0000,0x10000,source.data(),TRUE);
+            else SNCPUSetTrap(&cpus[side],0x7e0000,0x10000,ReadDMATestSource,NULL);
+            cpus[side].uOpenBus=0x99;
+            renders[side].SetPPU(&ppus[side]);
+            ppus[side].SetPPURender(&renders[side]);
+            ppus[side].Reset();
+            ppus[side].Write8(0x2100,0x80);
+            ppus[side].Write8(0x2115,(Uint8)vmain);
+            ppus[side].Write8(0x2116,0xfa);
+            ppus[side].Write8(0x2117,0x7f);
+            dmas[side].SetCPU(&cpus[side]); dmas[side].SetPPU(&ppus[side]);
+            dmas[side].SetVideoLine(0);
+            dmas[side].Write8(0,0,1); dmas[side].Write8(0,1,0x18);
+            dmas[side].Write8(0,2,(Uint8)from); dmas[side].Write8(0,3,(Uint8)(from>>8));
+            dmas[side].Write8(0,4,0x7e);
+            dmas[side].Write8(0,5,(Uint8)count); dmas[side].Write8(0,6,(Uint8)(count>>8));
+            dmas[side].SetMDMAEnable(1);
+        }
+        unsigned slices=0;
+        do
+        {
+            for (unsigned side=0;side<2;++side)
+            {
+                SNCPUAddCycles(&cpus[side],budget);
+                dmas[side].ProcessMDMA();
+            }
+            bool same=cpus[0].Cycles==cpus[1].Cycles &&
+                cpus[0].uOpenBus==cpus[1].uOpenBus &&
+                dmas[0].GetMDMAEnable()==dmas[1].GetMDMAEnable() &&
+                !memcmp(ppus[0].GetRegs(),ppus[1].GetRegs(),sizeof(SnesPPURegsT)) &&
+                !memcmp(ppus[0].GetVramPtr(0),ppus[1].GetVramPtr(0),65536);
+            for (unsigned reg=0;reg<7;++reg)
+                same= same && dmas[0].Read8(0,reg)==dmas[1].Read8(0,reg);
+            if (!same || ++slices>1024)
+            {
+                fprintf(stderr,"Mapped VRAM DMA mismatch src=%04x count=%u vmain=%02x budget=%u slice=%u\n",from,count,vmain,budget,slices);
+                return false;
+            }
+        } while(dmas[0].GetMDMAEnable());
+        ++cases;
+    }
+    printf("Mapped VRAM DMA: PASS (%u mapped/trapped cases)\n",cases);
+    return true;
+}
+
+/* Exercise actual Mode 2 decoding on repeated screen lines, with OPT
+   register transitions and mutations in BG3, tilemap and character RAM. */
+static bool CheckOptMapPolicy()
+{
+    SnesPPUOptMapPolicy policy{};
+    for (unsigned shift=0; shift<4; ++shift)
+    {
+        for (unsigned n=0;n<1024;++n)
+        {
+            if (!policy.Probe()) return false;
+            policy.Record(FALSE);
+        }
+        const unsigned count = 256u << std::min(shift,2u);
+        for (unsigned n=0;n<count;++n)
+            if (policy.Probe()) return false;
+    }
+    // One successful probe window brings the policy back to initial
+    // backoff. Warm map reuse must keep admission open.
+    for (unsigned n=0;n<2048;++n)
+    {
+        if (!policy.Probe()) return false;
+        policy.Record(n%1024==0);
+    }
+    if (policy.backoff || policy.skip) return false;
+    for (unsigned n=0;n<1024;++n)
+    {
+        if (!policy.Probe()) return false;
+        policy.Record(FALSE);
+    }
+    if (policy.skip!=256) return false;
+    puts("Mode 2 map admission: PASS (zero-hit backoff, bounded retry, warm recovery)");
+    return true;
+}
+
+static bool CheckOptLineRendering()
+{
+    size_t checked = 0;
+    uint64_t times[2]={};
+    g_RomLabOptHits = g_RomLabOptStores = g_RomLabNormalMode2Hits = g_RomLabOptMapHits = g_RomLabOptMapBypass = 0;
+    for (unsigned maps : {0u, 3u})
+    {
+        std::vector<uint8_t> expected;
+        for (unsigned cold=0; cold<3; ++cold)
+        {
+            SnesPPU ppu;
+            SnesPPURender render{};
+            render.SetPPU(&ppu);
+            ppu.SetPPURender(&render);
+            ppu.Reset();
+            uint32_t seed=0x829c16a5u;
+            for(unsigned i=0;i<SNESPPU_VRAM_NUMWORDS;++i)
+            {
+                seed=seed*1664525u+1013904223u;
+                *ppu.GetVramPtr(i)=(Uint16)(seed>>16);
+            }
+            for(unsigned i=0;i<256;++i) ppu.GetCGData()[i]=(Uint16)(i*127u & 0x7fffu);
+            render.UpdateVRAMRange(0,SNESPPU_VRAM_NUMWORDS);
+            auto *r=const_cast<SnesPPURegsT *>(ppu.GetRegs());
+            r->inidisp=15; r->bgmode=2; r->bg1sc=0xc0|maps;
+            r->bg2sc=0xd0|maps; r->bg3sc=0xe0|maps;
+            r->bg12nba=0x40; r->tm=r->ts=3; r->cgwsel=2; r->cgadsub=0x63;
+            CRenderSurface surface;
+            surface.Alloc(256,224,PixelFormatGetByEnum(PIXELFORMAT_RGBA8));
+            size_t pos=0;
+            g_RomLabOptCache = cold != 2;
+            const auto begin=std::chrono::steady_clock::now();
+            for(unsigned f=0;f<96;++f)
+            {
+                r->bg1hofs.w=(Uint16)((f/8)*5);
+                r->bg2hofs.w=(Uint16)(1023-(f/8)*11);
+                r->bg1vofs.w=(Uint16)(7+f/4); r->bg2vofs.w=(Uint16)(511-f/4);
+                r->bg3hofs.w=(Uint16)((f/16)*8);
+                r->bg3vofs.w=(Uint16)((f/24)*8);
+                Uint8 bgmode=(f%24==16)?0x42:2; // offset source tile size
+                if(f%24==18) bgmode=0x12; // 16x16 target: fallback
+                if(f%24==19) bgmode=0x22;
+                if(f%24==21) bgmode=1;
+                if(f%24==22) bgmode=5;
+                ppu.Write8(0x2105,bgmode);
+                r->tm = (f%12==9)?1:3;
+                r->ts = (f%12==10)?2:3;
+                r->cgwsel = (f%12==11)?0x12:2;
+                if(f%8==3) { ppu.GetCGData()[f&255] ^= 0x7fff; render.UpdateCGRAM(f&255,ppu.GetCGData()[f&255]); }
+                r->setini = (f%24==20)?SNESPPU_SETINI_INTERLACE:0;
+                r->mosaic=(f%24==17)?0x31:0;
+                if (!(f % 16))
+                {
+                    // Alternate which BG is offset-enabled, including neither
+                    // and both. Cover the full wrapped BG3 map.
+                    const unsigned enable = ((f/16)%4)*0x2000;
+                    for (unsigned i=0;i<(maps?4096u:1024u);++i)
+                    {
+                        auto *word=ppu.GetVramPtr(0x6000+i);
+                        *word=(*word&~0x6000u)|enable;
+                    }
+                    render.UpdateVRAMRange(0x6000,maps?4096u:1024u);
+                }
+                if(f%8==2 || f%8==4 || f%8==6)
+                {
+                    unsigned base=f%8==2?0x7000:f%8==4?0x6000:0;
+                    unsigned address=(base+((f*17)&1023))&0x7fff;
+                    *ppu.GetVramPtr(address)^=0xffff;
+                    render.UpdateVRAM(address);
+                }
+                // Blank CHR rows exercise the no-pixel-copy path while
+                // another layer still renders. Restore nonzero CHR later.
+                if(f==80 || f==88) {
+                    uint32_t resetSeed=0x829c16a5u;
+                    for(unsigned i=0;i<0x4000;++i) {
+                        resetSeed=resetSeed*1664525u+1013904223u;
+                        *ppu.GetVramPtr(i)=f==80?0:(Uint16)(resetSeed>>16);
+                    }
+                    render.UpdateVRAMRange(0,0x4000);
+                }
+                render.BeginRender(&surface);
+                for(unsigned line=1;line<=224;++line)
+                {
+                    if(cold == 1) render.UpdateVRAMRange(0,SNESPPU_VRAM_NUMWORDS);
+                    render.RenderLine(line);
+                    const uint8_t *pixels=surface.GetLinePtr(line-1);
+                    if(!cold) expected.insert(expected.end(),pixels,pixels+1024);
+                    else if(memcmp(expected.data()+pos,pixels,1024))
+                    {
+                        fprintf(stderr,"OPT cache mismatch map=%u frame=%u line=%u\n",maps,f,line);
+                        render.EndRender(); return false;
+                    }
+                    pos+=1024;
+                }
+                render.EndRender();
+            }
+            if(cold) checked+=pos/1024;
+            if(cold != 1)
+                times[cold==2] += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now()-begin).count();
+        }
+    }
+    g_RomLabOptCache = TRUE;
+    printf("Mode 2 OPT cache: PASS (%zu warm/cold/disabled raster lines; host %.3f/%.3f ms enabled/disabled)\n",
+        checked, times[0]/1e6, times[1]/1e6);
+    printf("Mode 2 cache host probes: %u OPT hits, %u normal hits, %u stores\n",g_RomLabOptHits-g_RomLabNormalMode2Hits,g_RomLabNormalMode2Hits,g_RomLabOptStores);
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT
+    printf("Mode 2 OPT map reuse: %u hits, %u adaptive bypasses\n",g_RomLabOptMapHits,g_RomLabOptMapBypass);
+    if (!g_RomLabOptMapHits || !g_RomLabOptMapBypass || g_RomLabNormalMode2Hits == g_RomLabOptHits) return false;
+    if (SNPPU_BG_CACHE_MODE2_NORMAL && !g_RomLabNormalMode2Hits) return false;
+#endif
+    return true;
+}
+
 /* Sources selected by CGADSUB can be entirely absent after composition.
    Compare their output with math disabled across clipping/brightness/hires.
    BG2 remains enabled on TS, making a dropped visible hires screen detectable. */
@@ -1465,6 +1686,10 @@ static int SelfTestCommand()
     if (!CheckActiveSCPUPollDifferential() || !CheckSCPUPollDifferential()) return 1;
     if (!CheckEmptyMathRendering()) return 1;
     if (!CheckBGFineXRendering()) return 1;
+    if (!CheckMappedVRAMDMA()) return 1;
+    if (!SnesPPUCheckOffset8Row()) return 1;
+    puts("OPT default row: PASS (270336 tile descriptors; scalar pixel-coordinate reference)");
+    if (!CheckOptMapPolicy() || !CheckOptLineRendering()) return 1;
     if (!CheckBGScrollRendering())
         return 1;
     if (!CheckSDD1MapAndSpeed())

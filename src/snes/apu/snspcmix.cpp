@@ -176,6 +176,7 @@ void SNSpcDspMix::BuildLookupTables(Uint32 nSampleRate)
 void SNSpcDspMix::Reset()
 {
 	memset(m_Channels, 0, sizeof(m_Channels));
+	m_nSampleRate = 0;
 }
 
 void SNSpcDspMix::KeyOn(Int32 iChannel)
@@ -185,8 +186,14 @@ void SNSpcDspMix::KeyOn(Int32 iChannel)
 
 	pChannel->eEnvState  = SNSPCDSP_ENVSTATE_ATTACK;
 	pChannel->nEnvCount  = 0;
+	/* Restart the envelope, BRR filter and Gaussian history even if the
+	   sample directory points to the block already being played. */
+	pChannel->iEnvelope = 0;
+	pChannel->iPhase = 14 << 16;
 	pChannel->SetBlockAddress(m_pDsp->GetSampleDir(pRegs->srcn, 0));
-	if (!pChannel->uBlockAddr) pChannel->uOldBlockAddr = 0xFFFF;
+	pChannel->uOldBlockAddr = pChannel->uBlockAddr;
+	memset(pChannel->BlockData, 0, sizeof(pChannel->BlockData));
+	pChannel->envx = pChannel->outx = 0;
     // clear endx
 	pChannel->endx		 = FALSE;
 }
@@ -241,13 +248,6 @@ Int32 SNSpcDspMix::OutputEnvelope(Int32 iChannel, Uint8 *pOut, Int32 nSamples)
 	{
 		SNSpcEnvStateE eNewState = pChannel->eEnvState;
 
-		#if !SNSPCDSP_MIXSILENCE
-		if (!pRegs->gain)
-		{
-			return 0;
-		}
-		#endif
-
 		if (pChannel->eEnvState!=SNSPCDSP_ENVSTATE_RELEASE && pChannel->eEnvState!=SNSPCDSP_ENVSTATE_SILENCE)
 		{
 			// enforce gain modes
@@ -284,6 +284,33 @@ Int32 SNSpcDspMix::OutputEnvelope(Int32 iChannel, Uint8 *pOut, Int32 nSamples)
 		return 0;
 	}
 #endif
+
+	/* Fixed GAIN is sampled continuously, including zero. Zero volume
+	   must not stop BRR decoding or override an active release. */
+	if (pChannel->eEnvState == SNSPCDSP_ENVSTATE_DIRECT)
+	{
+		pChannel->iEnvelope = (pRegs->gain & 0x7f) << (SNSPCDSP_ENVELOPE_BITS - 7);
+		pChannel->nEnvCount = 0;
+		pChannel->envx = pRegs->gain & 0x7f;
+		memset(pOut, pChannel->envx, nSamples);
+		return 1;
+	}
+
+	/* Rate zero has no ticks, not a very long but finite period.
+	   Clear the local countdown so a later nonzero rate can resume. */
+	const Bool bStoppedSustain =
+		pChannel->eEnvState == SNSPCDSP_ENVSTATE_SUSTAIN && !(pRegs->adsr2 & 0x1f);
+	const Bool bStoppedGain =
+		pChannel->eEnvState >= SNSPCDSP_ENVSTATE_INCREASELINEAR &&
+		pChannel->eEnvState <= SNSPCDSP_ENVSTATE_DECREASEEXP &&
+		!(pRegs->gain & 0x1f);
+	if (bStoppedSustain || bStoppedGain)
+	{
+		pChannel->nEnvCount = 0;
+		pChannel->envx = pChannel->iEnvelope >> (SNSPCDSP_ENVELOPE_BITS - 7);
+		memset(pOut, pChannel->envx, nSamples);
+		return 1;
+	}
 
 	PROF_ENTER("SNSpcDspOutputEnvelope");
 
@@ -333,6 +360,12 @@ Int32 SNSpcDspMix::OutputEnvelope(Int32 iChannel, Uint8 *pOut, Int32 nSamples)
 				break;
 
 			case SNSPCDSP_ENVSTATE_SUSTAIN:
+				if (!(pRegs->adsr2 & 0x1f))
+				{
+					nEnvCount = 0;
+					nEnvRate = 1 << 16;
+					break;
+				}
 				// get sustain rate
 				nEnvRate = m_SustainTicks[pRegs->adsr2&0x1F];
 				// update envelope
@@ -415,12 +448,6 @@ Int32 SNSpcDspMix::OutputEnvelope(Int32 iChannel, Uint8 *pOut, Int32 nSamples)
 				}
 				break;
 
-			case SNSPCDSP_ENVSTATE_DIRECT:
-				iEnvelope = pRegs->gain << (SNSPCDSP_ENVELOPE_BITS - 7);
-				nEnvCount = 0x10000000;
-				nEnvRate  = 0;
-				break;
-
 			default:
 			case SNSPCDSP_ENVSTATE_SILENCE:
 				iEnvelope = 0;
@@ -449,12 +476,7 @@ Int32 SNSpcDspMix::OutputEnvelope(Int32 iChannel, Uint8 *pOut, Int32 nSamples)
 	// update envx
 	pChannel->envx = iEnvelope >> (SNSPCDSP_ENVELOPE_BITS - 7);
 
-	// voice ended?
-	if (pChannel->eEnvState == SNSPCDSP_ENVSTATE_SILENCE)
-	{
-		// signal end of channel
-		pChannel->endx = TRUE;
-	}
+	// ENDX belongs to BRR end headers, not to envelope release.
 
 	PROF_LEAVE("SNSpcDspOutputEnvelope");
 	return 1;
@@ -610,37 +632,64 @@ Int32 SNSpcDspMixFull::OutputSample(Int32 iChannel, Int16 *pOut, Int32 nSamples,
 	iPhaseInc = bNativeRate ? uPitch : uPitch * SNSPCDSP_SAMPLERATE / nSampleRate;
 	iPhaseInc <<= 4;
 
-	while (nSamples > 0)
-	{
-		Int16 *pSample;
-
-		if (iPhase >= (14 << 16))
-		{
-			/* Fetch two samples early. BlockData[0][14..15] is physically
-			   adjacent to BlockData[1][0..15], so the Gaussian window can safely
-			   address pSample[-1..2] across a BRR block boundary. */
-			FetchBlock(iChannel);
-			iPhase -= (16<<16);
-		}
-
-		pSample = &pBlockData[iPhase>>16];
-		*pOut++ = SNSpcDspInterpolateGaussian(pSample, (Uint16)iPhase);
-
-		// next sample. PMON uses the previous voice's output from the same
-		// sample time. Channels without PMON retain the old constant-step path.
-		Int32 iStepPhaseInc = iPhaseInc;
-		if (pPitchMod)
-		{
-			Uint32 uModPitch =
-				SNSpcDspApplyPitchMod(uPitch, *pPitchMod++);
-			iStepPhaseInc =
-				(Int32)(bNativeRate ? uModPitch : uModPitch * SNSPCDSP_SAMPLERATE / nSampleRate);
-			iStepPhaseInc <<= 4;
-		}
-		iPhase += iStepPhaseInc;
-
-		nSamples--;
-	}
+    // Unmodulated voices are common. Resolve pitch once per block and
+    // avoid testing PMON for every sample. Integer phase steps keep the
+    // same Gaussian coefficient quartet, even across BRR block refills.
+    if (!pPitchMod && !(iPhaseInc & 0xffff))
+    {
+        const Uint32 frac = ((Uint32)iPhase >> 8) & 0xffu;
+        const Int32 c0 = _SNSpcDspGaussian[255 - frac];
+        const Int32 c1 = _SNSpcDspGaussian[511 - frac];
+        const Int32 c2 = _SNSpcDspGaussian[256 + frac];
+        const Int32 c3 = _SNSpcDspGaussian[frac];
+        while (nSamples-- > 0)
+        {
+            if (iPhase >= (14 << 16))
+            {
+                FetchBlock(iChannel);
+                iPhase -= (16 << 16);
+            }
+            const Int16 *sample = &pBlockData[iPhase >> 16];
+            Int32 value = (c0 * sample[-1]) >> 11;
+            value += (c1 * sample[0]) >> 11;
+            value += (c2 * sample[1]) >> 11;
+            value = (Int16)value;
+            value += (c3 * sample[2]) >> 11;
+            *pOut++ = (Int16)(SNSpcDspClamp16(value) & ~1);
+            iPhase += iPhaseInc;
+        }
+    }
+    else if (!pPitchMod)
+    {
+        while (nSamples-- > 0)
+        {
+            if (iPhase >= (14 << 16))
+            {
+                FetchBlock(iChannel);
+                iPhase -= (16 << 16);
+            }
+            *pOut++ = SNSpcDspInterpolateGaussian(&pBlockData[iPhase >> 16],
+                                                     (Uint16)iPhase);
+            iPhase += iPhaseInc;
+        }
+    }
+    else
+    {
+        // PMON is sample-dependent and must retain the original ordering.
+        while (nSamples-- > 0)
+        {
+            if (iPhase >= (14 << 16))
+            {
+                FetchBlock(iChannel);
+                iPhase -= (16 << 16);
+            }
+            *pOut++ = SNSpcDspInterpolateGaussian(&pBlockData[iPhase >> 16],
+                                                     (Uint16)iPhase);
+            const Uint32 modPitch = SNSpcDspApplyPitchMod(uPitch, *pPitchMod++);
+            iPhase += (Int32)((bNativeRate ? modPitch :
+                       modPitch * SNSPCDSP_SAMPLERATE / nSampleRate) << 4);
+        }
+    }
 
 	// voice ended?
 	if (!pChannel->HasBlock())
@@ -1133,9 +1182,9 @@ void SNSpcDspMixFull::Mix(CMixBuffer *pMixBuf)
 			PROF_LEAVE("SNSpcDspOutputNoise");
 		}
 
-		// check mute
-		if (!(uFlags & 0x40))
-		{
+        /* FLG.6 mutes only the final DAC output. Voices, envelopes,
+           pitch modulation and echo RAM must continue advancing. */
+        {
 			/* DSP writes were synchronized above and registers stay stable for
 			   this block. PMON bit 0 is ignored; only a following modulated voice
 			   consumes the full preceding voice-output buffer. */
@@ -1236,13 +1285,27 @@ void SNSpcDspMixFull::Mix(CMixBuffer *pMixBuf)
 				(uFlags & 0x20) == 0);
 		}
 
-		// mix main + echo to output buffer
-		PROF_ENTER("SNSpcDspMixEcho");
-		_MixEcho(OutLeftData, pData->Main[0], pData->Echo[0], nSamples,
-			(Int8)m_pDsp->GetReg(SNSPCDSP_REG_MVOLL), (Int8)m_pDsp->GetReg(SNSPCDSP_REG_EVOLL));
-		_MixEcho(OutRightData, pData->Main[1], pData->Echo[1], nSamples,
-			(Int8)m_pDsp->GetReg(SNSPCDSP_REG_MVOLR), (Int8)m_pDsp->GetReg(SNSPCDSP_REG_EVOLR));
-		PROF_LEAVE("SNSpcDspMixEcho");
+        // FLG.6 gates the DAC, not voice/echo state. Those paths have
+        // already advanced above; computing a muted output is redundant.
+        // There is likewise no need for the right DAC in mono mode.
+        PROF_ENTER("SNSpcDspMixEcho");
+        if (uFlags & 0x40)
+        {
+            memset(OutLeftData, 0, sizeof(Int16) * nSamples);
+            if (nSampleChannels == 2)
+                memset(OutRightData, 0, sizeof(Int16) * nSamples);
+        }
+        else
+        {
+            _MixEcho(OutLeftData, pData->Main[0], pData->Echo[0], nSamples,
+                (Int8)m_pDsp->GetReg(SNSPCDSP_REG_MVOLL),
+                (Int8)m_pDsp->GetReg(SNSPCDSP_REG_EVOLL));
+            if (nSampleChannels == 2)
+                _MixEcho(OutRightData, pData->Main[1], pData->Echo[1], nSamples,
+                    (Int8)m_pDsp->GetReg(SNSPCDSP_REG_MVOLR),
+                    (Int8)m_pDsp->GetReg(SNSPCDSP_REG_EVOLR));
+        }
+        PROF_LEAVE("SNSpcDspMixEcho");
 
 		// output buffer to sound hardware
 		if (nSampleChannels == 2)
@@ -1374,8 +1437,8 @@ void SNSpcDspMixSilent::Mix(CMixBuffer *pMixBuf)
 		m_nSampleRate = nSampleRate;
 	}
 
-	if (!(m_pDsp->GetReg(SNSPCDSP_REG_FLG) & 0x40)) // check mute
-	{
+    /* Even with DAC mute enabled, the voice timeline keeps running. */
+    {
 		for (iChannel=0; iChannel < SNSPCDSP_CHANNEL_NUM; iChannel++)
 		{
 			// calculate envelope values for channel

@@ -16,6 +16,7 @@
 #include "snppuhires.h"
 #include "snppubglinecache.h"
 #include "snppuvramstamp.h"
+#include "snppuoptcache.h"
 #include "snppumode7.h"
 #if CODE_PLATFORM == CODE_PS2 && defined(SNES_VU0_SHADOW) && SNES_VU0_SHADOW
 #include "snppuvu0.h"
@@ -66,6 +67,11 @@
 #endif
 #ifndef SNPPU_OBJ_SKIP_EMPTY
 #define SNPPU_OBJ_SKIP_EMPTY (TRUE)
+#endif
+
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+Bool g_RomLabOptCache = TRUE;
+Uint32 g_RomLabOptHits = 0, g_RomLabOptStores = 0, g_RomLabNormalMode2Hits = 0, g_RomLabOptMapHits = 0, g_RomLabOptMapBypass = 0;
 #endif
 
 static void _FetchMode7(Uint8 *pLine, SnesPPU *pPPU, Int32 iLine, SNMaskT *pPriority, SNMaskT *pOpaque, SNMaskT *pBG2);
@@ -141,6 +147,13 @@ static Uint8
 	_SnesPPU_BGLineCacheVictim[4][SNPPU_BG_LINE_CACHE_LINES] _ALIGN(64);
 #endif
 static SnesPPUVramStampT _SnesPPU_BGLineVram;
+#if SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+static SnesPPUOptLineEntry _SnesPPU_OptLines[2][256] _ALIGN(64);
+static SnesPPUOptMapEntry _SnesPPU_OptMaps[2][256] _ALIGN(64);
+static SnesPPUOptMapPolicy _SnesPPU_OptMapPolicy[2];
+static SnesPPUOptPageMemo _SnesPPU_OptPageMemo;
+static SnesPPUOptDependencyMemo _SnesPPU_OptDependencyMemo[2];
+#endif
 
 /* Renderer-local mask shift for the only range used by BG fine X (0..7).
    SNMaskSHL lives in another translation unit, so every cached BG restore and
@@ -428,6 +441,13 @@ void SnesPPUInvalidateChrCache(Uint32 uWordAddress, Uint32 nWords)
 	if (_SnesPPU_BGLineVram.Invalidate(uWordAddress, nWords))
 	{
 		memset(_SnesPPU_BGLineCache, 0, sizeof(_SnesPPU_BGLineCache));
+#if SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+        memset(_SnesPPU_OptLines, 0, sizeof(_SnesPPU_OptLines));
+        memset(_SnesPPU_OptMaps, 0, sizeof(_SnesPPU_OptMaps));
+        memset(_SnesPPU_OptMapPolicy, 0, sizeof(_SnesPPU_OptMapPolicy));
+        memset(&_SnesPPU_OptPageMemo, 0, sizeof(_SnesPPU_OptPageMemo));
+        memset(_SnesPPU_OptDependencyMemo, 0, sizeof(_SnesPPU_OptDependencyMemo));
+#endif
 #if SNPPU_BG_LINE_CACHE_WAYS > 1
 		memset(_SnesPPU_BGLineCacheNormal, 0,
 			sizeof(_SnesPPU_BGLineCacheNormal));
@@ -920,8 +940,9 @@ static _INLINE void _FetchPhysicalCHR2Row(
 			(const SnesChrLookup64T *)&SNPPU_BG_PLANE_LOOKUP[0];
 		Uint32 p0 = pTile2->uPlane01[0][0];
 		Uint32 p1 = pTile2->uPlane01[0][1];
-		Uint64 uData = (*pLookup)[p0] | ((*pLookup)[p1] << 1);
-		Uint32 uOpaque = SNPPU_BG_HFLIP_LOOKUP[1][p0 | p1];
+		const Uint32 planes = p0 | p1;
+		Uint64 uData = planes ? (*pLookup)[p0] | ((*pLookup)[p1] << 1) : 0;
+		Uint32 uOpaque = planes ? SNPPU_BG_HFLIP_LOOKUP[1][planes] : 0;
 
 #if SNPPU_BG_CHR_CACHE
 		SnesPPUChrCacheStore2(&_SnesPPU_ChrCache, uRowAddr,
@@ -962,13 +983,13 @@ static _INLINE void _FetchPhysicalCHR4Row(
 		Uint32 p1 = pTile4->uPlane01[0][1];
 		Uint32 p2 = pTile4->uPlane23[0][0];
 		Uint32 p3 = pTile4->uPlane23[0][1];
-		Uint64 uData =
-			(*pLookup)[p0] |
+		const Uint32 planes = p0 | p1 | p2 | p3;
+		Uint64 uData = planes ?
+			((*pLookup)[p0] |
 			((*pLookup)[p1] << 1) |
 			((*pLookup)[p2] << 2) |
-			((*pLookup)[p3] << 3);
-		Uint32 uOpaque =
-			SNPPU_BG_HFLIP_LOOKUP[1][p0 | p1 | p2 | p3];
+			((*pLookup)[p3] << 3)) : 0;
+		Uint32 uOpaque = planes ? SNPPU_BG_HFLIP_LOOKUP[1][planes] : 0;
 
 #if SNPPU_BG_CHR_CACHE
 		SnesPPUChrCacheStore4(&_SnesPPU_ChrCache, uRowAddr,
@@ -1942,6 +1963,37 @@ static void _RenderBGData_O(Uint8 *pLine8, Uint8 *pSrc8, SNMaskT *pBGMask, Uint3
 
 #endif
 
+/* Fully opaque BG rows with fine scroll need neither mask lookup nor
+   16 independent unaligned memcpy operations. Carry the previous input
+   qword through the loop, reading the 17th qword only from the existing
+   padded 264-pixel BG carrier. */
+static inline void _CopyOpaqueBGRow(Uint8 *dst, const Uint8 *src, unsigned fine)
+{
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    if (fine && !(((uintptr_t)dst | (uintptr_t)src) & 15u))
+    {
+        const Uint8 *end = src + 256;
+        __asm__ __volatile__(
+            ".set push\n\t"
+            ".set noreorder\n\t"
+            "mtsab %3,0\n\t"
+            "lq $8,0(%1)\n\t"
+            "1: lq $9,16(%1)\n\t"
+            "qfsrv $10,$9,$8\n\t"
+            "sq $10,0(%0)\n\t"
+            "addiu %1,%1,16\n\t"
+            "addiu %0,%0,16\n\t"
+            "bne %1,%2,1b\n\t"
+            "por $8,$9,$0\n\t"
+            ".set pop"
+            : "+&r"(dst), "+&r"(src) : "r"(end), "r"(fine)
+            : "$8","$9","$10","memory");
+        return;
+    }
+#endif
+    memcpy(dst,src+fine,256);
+}
+
 static void _RenderBG8(Uint8 *pLine8, SNMaskT *pLine, SNMaskT *pBGPlane, SNMaskT *pWindow, Uint32 uBitDepth, SNMaskT *pAddSubMask, Uint8 bAddSubMask, SNMaskT *pBGPri, SNMaskT *pExtraMask, Uint32 uPriority, Bool &bRendered, Uint32 uScrollX, Uint8 uMaskClass)
 {
 	if (uBitDepth!=0)
@@ -2106,7 +2158,7 @@ static void _RenderBG8(Uint8 *pLine8, SNMaskT *pLine, SNMaskT *pBGPlane, SNMaskT
 		if (BGMask.uMask64[0] == ~0ull && BGMask.uMask64[1] == ~0ull &&
 		    BGMask.uMask64[2] == ~0ull && BGMask.uMask64[3] == ~0ull)
 		{
-			memcpy(pLine8, (const Uint8 *)pBGPlane + (uScrollX & 7), 256);
+			_CopyOpaqueBGRow(pLine8, (const Uint8 *)pBGPlane, uScrollX & 7);
 			bRendered = TRUE;
 			return;
 		}
@@ -2132,6 +2184,19 @@ static _INLINE void _DecodeOBJRow4(SnesChrLookupT *pLookup, Uint8 *pHFlip,
 	Uint32 uPlane0, Uint32 uPlane1, Uint32 uPlane2, Uint32 uPlane3,
 	Uint32 *pTile0, Uint32 *pTile1, Uint32 *pOpaque)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    // Each table entry is eight independent byte lanes. Shifts by 0..3
+    // cannot carry across a byte, so perform one native 64-bit operation
+    // per plane (the EE already has 64-bit integer registers).
+    Uint64 p0, p1, p2, p3;
+    memcpy(&p0, (*pLookup)[uPlane0], 8);
+    memcpy(&p1, (*pLookup)[uPlane1], 8);
+    memcpy(&p2, (*pLookup)[uPlane2], 8);
+    memcpy(&p3, (*pLookup)[uPlane3], 8);
+    const Uint64 data = p0 | (p1 << 1) | (p2 << 2) | (p3 << 3);
+    *pTile0 = (Uint32)data;
+    *pTile1 = (Uint32)(data >> 32);
+#else
 	Uint32 uTile0 = (*pLookup)[uPlane0][0] << 0;
 	Uint32 uTile1 = (*pLookup)[uPlane0][1] << 0;
 
@@ -2144,6 +2209,7 @@ static _INLINE void _DecodeOBJRow4(SnesChrLookupT *pLookup, Uint8 *pHFlip,
 
 	*pTile0 = uTile0;
 	*pTile1 = uTile1;
+#endif
 	*pOpaque = pHFlip[uPlane0 | uPlane1 | uPlane2 | uPlane3];
 }
 
@@ -2418,19 +2484,6 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 	Uint8 uFetchLayers;
 	Bool bRendered;
 
-	/* Track last-used BG line cache index PER SCREEN LINE per layer for cross-index scroll reuse.
-	   When scroll changes, line Y maps to a different cache index.
-	   We check the previous frame's index FOR THE SAME LINE Y for scroll reuse. */
-	static Uint32 s_uLastLineCacheIndex[4][240];
-	static Bool s_bLastLineCacheIndexInit = FALSE;
-	if (!s_bLastLineCacheIndexInit)
-	{
-		for (Int32 i = 0; i < 4; i++)
-			for (Int32 j = 0; j < 240; j++)
-				s_uLastLineCacheIndex[i][j] = ~0u;
-		s_bLastLineCacheIndexInit = TRUE;
-	}
-
 	SNMaskT *pMain = pRenderInfo->Main;
 	SNMaskT *pSub = pRenderInfo->Sub;
 	SNMaskT *pBGWindow = pRenderInfo->BGWindow;
@@ -2552,6 +2605,10 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 #endif
 	PROF_LEAVE("FetchOBJ");
 	SNTARGET_BEGIN(_targetBGFetch);
+    // Borrow Mode 2 cache rows only for this scanline. No cached pointer
+    // escapes into persistent render state or another layer's cache.
+    SNMaskT *composePlanes[4] = {pRenderInfo->BGPlanes[0],
+        pRenderInfo->BGPlanes[1], pRenderInfo->BGPlanes[2], pRenderInfo->BGPlanes[3]};
 
 	if ((pRegs->bgmode&7)!=7)
 	{
@@ -2559,8 +2616,12 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 		Uint8 uBGFlags[4];
 		Uint16 *pOffset = NULL;
 		Uint32 uOffsetOR = 0;
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+        SnesPPUOptLineEntry *optStore[2] = {NULL, NULL};
+        SnesRenderTileT *optTiles[2] = {NULL, NULL};
+#endif
 
-		if (((pRegs->bgmode&7)==2 || (pRegs->bgmode&7)==4 || (pRegs->bgmode&7)==6) &&
+        if (((pRegs->bgmode&7)==2 || (pRegs->bgmode&7)==4 || (pRegs->bgmode&7)==6) &&
 		    (uFetchLayers & (SNESPPU_MASK_BG1 | SNESPPU_MASK_BG2)))
 		{
 			pOffset = pRenderInfo->BGOffset;
@@ -2586,8 +2647,115 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 				continue;
 			}
 
-			// is offset enabled for this BG layer?
-			if (uOffsetOR & (0x2000 << iBG))
+            const Bool offsetActive = (uOffsetOR & (0x2000 << iBG)) != 0;
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+                if (
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+                    g_RomLabOptCache &&
+#endif
+                    uBGMode == 2 && iBG < 2 && iLine >= 0 && iLine < 256 &&
+                    (offsetActive || SNPPU_BG_CACHE_MODE2_NORMAL) &&
+                    BGInfo[iBG].uChrSize == 0 && BGInfo[iBG].uBitDepth == 4 &&
+                    BGInfo[iBG].uMosaic == 0)
+                {
+                    const Uint32 index = offsetActive ? (Uint32)iLine :
+                        ((BGInfo[iBG].uScrollY + (Uint32)iLine) & 255u);
+                    SnesPPUOptLineEntry &entry = _SnesPPU_OptLines[iBG][index];
+                    const SnesPPUOptLineKey key = SnesPPUOptMakeKey(BGInfo[iBG], BGInfo[2], offsetActive, iLine);
+#if SNDBG_LOG
+                    const Uint32 tValidate = ProfCtrGetCycle();
+#endif
+                    const Bool hit = entry.Matches(key, _SnesPPU_BGLineVram, &_SnesPPU_OptPageMemo);
+#if SNDBG_LOG
+                    g_TmgCycBGLineValidate += ProfCtrGetCycle() - tValidate;
+#endif
+                    if (hit)
+                    {
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+                        ++g_RomLabOptHits;
+                        if (!offsetActive) ++g_RomLabNormalMode2Hits;
+#endif
+#if SNDBG_LOG
+                        const Uint32 tRestore = ProfCtrGetCycle();
+#endif
+                        composePlanes[iBG] = entry.planes;
+                        // The scratch planes are not populated on a hit.
+                        // A later miss must decode them before composing.
+                        pRenderInfo->BGMaskClass[iBG] = entry.maskClass;
+                        // Ordinary FetchBG must not reuse descriptors from a different line.
+                        pRenderInfo->uBGVramAddr[iBG] = 0xFFFFFFFFu;
+                        uBGFlags[iBG] = 0;
+#if SNDBG_LOG
+                        g_DbgBGLineCacheHits++;
+                        ++g_DbgMode2Cache[offsetActive ? 1 : 0][0];
+                        g_TmgCycBGLineRestore += ProfCtrGetCycle() - tRestore;
+#endif
+                        continue;
+                    }
+                    if (offsetActive)
+                    {
+                        SnesPPUOptMapEntry &map = _SnesPPU_OptMaps[iBG][index];
+                        SnesPPUOptMapPolicy &policy = _SnesPPU_OptMapPolicy[iBG];
+                        const Bool probe = policy.Probe();
+                        const Bool mapHit = probe && map.Matches(key, _SnesPPU_BGLineVram);
+                        if (probe) policy.Record(mapHit);
+                        if (mapHit)
+                        {
+                            optTiles[iBG] = map.tiles;
+                            uBGFlags[iBG] = SNPPU_BGFLAGS_FETCHCHR |
+                                SNPPU_BGFLAGS_FETCHPAL | SNPPU_BGFLAGS_OFFSET;
+#if SNDBG_LOG
+                            ++g_DbgOptMapHits;
+#endif
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+                            ++g_RomLabOptMapHits;
+#endif
+                            // Pixel data may be stale; only tile metadata is reused.
+                        }
+                        else
+                        {
+                            const Bool store = probe;
+                            SnesRenderTileT *tiles = store ? map.tiles : pRenderInfo->Tiles[iBG];
+                            uBGFlags[iBG] = FetchBGOffset(&BGInfo[iBG],
+                                tiles, 33, iLine, pOffset,
+                                0x2000 << iBG, FALSE);
+                            if (store)
+                            {
+                                optTiles[iBG] = map.tiles;
+                                map.Store(key, BGInfo[iBG], BGInfo[2], _SnesPPU_BGLineVram);
+                            }
+                            else
+                            {
+#if SNDBG_LOG
+                                ++g_DbgOptMapBypass;
+#endif
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+                                ++g_RomLabOptMapBypass;
+#endif
+                            }
+                        }
+                        pRenderInfo->uBGVramAddr[iBG] = 0xFFFFFFFFu;
+                    }
+                    if (entry.ShouldStore(key))
+                    {
+                        optStore[iBG] = &entry;
+                        // FetchBG can retain valid map descriptors within a tile row.
+                        // Force only CHR decoding below if it would otherwise reuse pixels.
+#if SNDBG_LOG
+                        g_DbgBGLineCacheMisses++;
+                        ++g_DbgMode2Cache[offsetActive ? 1 : 0][1];
+#endif
+                    }
+#if SNDBG_LOG
+                    else ++g_DbgMode2Cache[offsetActive ? 1 : 0][2];
+#endif
+                    if (offsetActive) continue;
+                }
+#if SNDBG_LOG
+                else if (uBGMode == 2 && iBG < 2) ++g_DbgMode2Cache[offsetActive ? 1 : 0][3];
+#endif
+#endif
+			if (offsetActive)
 			{
 				// fetch BGline with offset
 				PROF_ENTER("FetchBGOffset");
@@ -2601,7 +2769,11 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 				// fetch line without offset
 				PROF_ENTER("FetchBG");
 				uBGFlags[iBG] = FetchBG(&BGInfo[iBG], pRenderInfo->Tiles[iBG], 33, iLine, pRenderInfo->uBGVramAddr[iBG]);
-				PROF_LEAVE("FetchBG");
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+                if (iBG < 2 && optStore[iBG])
+                    uBGFlags[iBG] |= SNPPU_BGFLAGS_FETCHCHR | SNPPU_BGFLAGS_FETCHPAL;
+#endif
+                PROF_LEAVE("FetchBG");
 			}
 		}
 #if SNDBG_LOG
@@ -2638,6 +2810,9 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 				Int32 nFetchTiles = 33;
 				Int32 iFetchTile = 0;
 				SnesRenderTileT *pFetchTiles = pRenderInfo->Tiles[iBG];
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+                if (iBG < 2 && optTiles[iBG]) pFetchTiles = optTiles[iBG];
+#endif
 
 #if SNPPU_BG_CACHE && SNPPURENDER_CHR64
 				SnesPPUBGLineCacheEntryT *pLineCache = NULL;
@@ -2689,8 +2864,6 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 #if SNDBG_LOG
 						g_DbgBGLineCacheHits++;
 #endif
-						/* Track last-used index for cross-index scroll reuse */
-						s_uLastLineCacheIndex[iBG][iLine] = uLineCacheIndex;
 						continue;
 					}
 
@@ -2719,8 +2892,6 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 #if SNDBG_LOG
 						g_DbgBGLineCacheHits++;
 #endif
-						/* Track last-used index for cross-index scroll reuse */
-						s_uLastLineCacheIndex[iBG][iLine] = uLineCacheIndex;
 						continue;
 					}
 #endif
@@ -2728,7 +2899,10 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 					/* A short horizontal move retains the overlapping cells.
 					   Copy before replacement can overwrite the source key. */
 					SnesPPUBGLineCacheEntryT *pOverlap = NULL;
-					Int32 nScrollStep = pPrimary->uReady ?
+					// The eight-pixel overlap is valid for normal-resolution rows.
+                    // Native hires pairs require both physical phases to be decoded
+                    // together; mixed Mode 2/5 transitions expose stale edge pixels.
+                    Int32 nScrollStep = pPrimary->uReady && !bHiresPair ?
 						SnesPPUBGLineCacheScrollStep(&pPrimary->Key,
 							uBGGeneration, pRenderInfo->uBGVramAddr[iBG],
 							iBG, uBGMode, &BGInfo[iBG]) : 0;
@@ -2744,40 +2918,8 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 					}
 #endif
 
-					/* NEW: If scroll changed, the line maps to a different cache index.
-					   Check the PREVIOUS frame's index for the SAME LINE Y for scroll reuse.
-					   (For vertical scroll, the source line's cache entry maps to the SAME index
-					   as the current line needs, so we already check it via direct hit above.) */
-					if (!nScrollStep && s_uLastLineCacheIndex[iBG][iLine] != ~0u)
-					{
-						Uint32 uCheckIndex = s_uLastLineCacheIndex[iBG][iLine];
-						if (uCheckIndex != uLineCacheIndex && uCheckIndex < SNPPU_BG_LINE_CACHE_LINES)
-						{
-							SnesPPUBGLineCacheEntryT *pLastPrimary =
-								&_SnesPPU_BGLineCache[iBG][uCheckIndex];
-							if (pLastPrimary->uReady)
-							{
-								nScrollStep = SnesPPUBGLineCacheScrollStep(&pLastPrimary->Key,
-									uBGGeneration, pRenderInfo->uBGVramAddr[iBG],
-									iBG, uBGMode, &BGInfo[iBG]);
-								if (nScrollStep) pOverlap = pLastPrimary;
-							}
-#if SNPPU_BG_LINE_CACHE_WAYS > 1
-							if (!nScrollStep && !bHiresPair)
-							{
-								SnesPPUBGLineCacheNormalEntryT *pLastSecondary =
-									&_SnesPPU_BGLineCacheNormal[iBG][uCheckIndex];
-								if (pLastSecondary->uReady)
-								{
-									nScrollStep = SnesPPUBGLineCacheScrollStep(&pLastSecondary->Key,
-										uBGGeneration, pRenderInfo->uBGVramAddr[iBG],
-										iBG, uBGMode, &BGInfo[iBG]);
-									if (nScrollStep) pNormalOverlap = pLastSecondary;
-								}
-							}
-#endif
-						}
-					}
+					/* ScrollStep accepts only X changes and an identical Y/size key.
+					   Those changes cannot select another world-row slot. */
 					if (nScrollStep)
 					{
 						if (pOverlap)
@@ -2805,8 +2947,6 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 #if SNDBG_LOG
 						g_DbgBGLineCacheScrolls++;
 #endif
-						/* Track last-used index for cross-index scroll reuse */
-						s_uLastLineCacheIndex[iBG][iLine] = uLineCacheIndex;
 					}
 
 					/* Empty entries win. Once both ways are populated, replace the
@@ -2845,8 +2985,11 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 #if SNDBG_LOG
 				else
 				{
-					g_DbgBGLineCacheBypasses++;
-				}
+					#if SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+                    if (iBG >= 2 || !optStore[iBG])
+#endif
+                    g_DbgBGLineCacheBypasses++;
+                }
 #endif
 #endif
 #if SNDBG_LOG
@@ -2921,6 +3064,39 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 					TempMask[1], (BGInfo[iBG].uScrollX & 7));
 #endif
 
+#if SNPPU_BG_CACHE && SNPPU_BG_CACHE_OPT && SNPPURENDER_CHR64
+                if (iBG < 2 && optStore[iBG])
+                {
+#if SNDBG_LOG
+                    const Uint32 tStore = ProfCtrGetCycle();
+#endif
+#if defined(SNESTICLE_ROMLAB) && SNESTICLE_ROMLAB
+                    ++g_RomLabOptStores;
+#endif
+                    SnesPPUOptLineEntry &entry = *optStore[iBG];
+                    entry.planes[SNPPU_BGPLANE_OPAQUE] = pRenderInfo->BGPlanes[iBG][SNPPU_BGPLANE_OPAQUE];
+                    entry.planes[SNPPU_BGPLANE_PRI] = pRenderInfo->BGPlanes[iBG][SNPPU_BGPLANE_PRI];
+                    // These masks are already fine-X shifted and contain exactly
+                    // 256 bits, unlike the raw 264-bit Mode 1/5 cache masks.
+                    entry.maskClass = SNPPU_BG_MASKCLASS_VALID;
+                    if (!SNMaskIsEmpty(&entry.planes[SNPPU_BGPLANE_OPAQUE])) entry.maskClass |= SNPPU_BG_MASKCLASS_OPAQUE_ANY;
+                    if (!SNMaskIsEmpty(&entry.planes[SNPPU_BGPLANE_PRI])) entry.maskClass |= SNPPU_BG_MASKCLASS_PRIORITY_ANY;
+                    if ((entry.planes[SNPPU_BGPLANE_OPAQUE].uMask64[0] == entry.planes[SNPPU_BGPLANE_PRI].uMask64[0]) &&
+                        (entry.planes[SNPPU_BGPLANE_OPAQUE].uMask64[1] == entry.planes[SNPPU_BGPLANE_PRI].uMask64[1]) &&
+                        (entry.planes[SNPPU_BGPLANE_OPAQUE].uMask64[2] == entry.planes[SNPPU_BGPLANE_PRI].uMask64[2]) &&
+                        (entry.planes[SNPPU_BGPLANE_OPAQUE].uMask64[3] == entry.planes[SNPPU_BGPLANE_PRI].uMask64[3]))
+                        entry.maskClass |= SNPPU_BG_MASKCLASS_PRIORITY_SAME;
+                    if (entry.maskClass & SNPPU_BG_MASKCLASS_OPAQUE_ANY)
+                        SnesPPUBGLineCacheCopyPixels((Uint8 *)entry.planes, (Uint8 *)pRenderInfo->BGPlanes[iBG]);
+                    pRenderInfo->BGMaskClass[iBG] = entry.maskClass;
+                    _SnesPPU_OptDependencyMemo[iBG].Set(entry, BGInfo[iBG], BGInfo[2], pFetchTiles,
+                        (uBGFlags[iBG] & SNPPU_BGFLAGS_OFFSET) != 0, _SnesPPU_BGLineVram.uEpoch);
+                    entry.epoch = _SnesPPU_BGLineVram.uEpoch;
+#if SNDBG_LOG
+                    g_TmgCycBGLineStore += ProfCtrGetCycle() - tStore;
+#endif
+                }
+#endif
 #if SNPPU_BG_CACHE && SNPPURENDER_CHR64
 				if (pLineCache)
 				{
@@ -3000,13 +3176,13 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 
 	// render bg layers to main screen
 	if (tm & SNESPPU_MASK_BG4)
-		_RenderBG8(pMain8, pMain, pRenderInfo->BGPlanes[3], (tmw&SNESPPU_MASK_BG4) ? &pBGWindow[3] : NULL, BGInfo[3].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG4, NULL, NULL, BGInfo[3].Priority, bRendered, BGInfo[3].uScrollX, pRenderInfo->BGMaskClass[3] );
+		_RenderBG8(pMain8, pMain, composePlanes[3], (tmw&SNESPPU_MASK_BG4) ? &pBGWindow[3] : NULL, BGInfo[3].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG4, NULL, NULL, BGInfo[3].Priority, bRendered, BGInfo[3].uScrollX, pRenderInfo->BGMaskClass[3] );
 	if (tm & SNESPPU_MASK_BG3)
-		_RenderBG8(pMain8, pMain, pRenderInfo->BGPlanes[2], (tmw&SNESPPU_MASK_BG3) ? &pBGWindow[2] : NULL, BGInfo[2].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG3, &BG3Pri, NULL, BGInfo[2].Priority, bRendered, BGInfo[2].uScrollX, pRenderInfo->BGMaskClass[2]);
+		_RenderBG8(pMain8, pMain, composePlanes[2], (tmw&SNESPPU_MASK_BG3) ? &pBGWindow[2] : NULL, BGInfo[2].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG3, &BG3Pri, NULL, BGInfo[2].Priority, bRendered, BGInfo[2].uScrollX, pRenderInfo->BGMaskClass[2]);
 	if (tm & SNESPPU_MASK_BG2)
-		_RenderBG8(pMain8, pMain, pRenderInfo->BGPlanes[1], (tmw&SNESPPU_MASK_BG2) ? &pBGWindow[1] : NULL, BGInfo[1].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG2, NULL, bBG3Pri ? &BG3Pri : NULL, BGInfo[1].Priority, bRendered, BGInfo[1].uScrollX, pRenderInfo->BGMaskClass[1]);
+		_RenderBG8(pMain8, pMain, composePlanes[1], (tmw&SNESPPU_MASK_BG2) ? &pBGWindow[1] : NULL, BGInfo[1].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG2, NULL, bBG3Pri ? &BG3Pri : NULL, BGInfo[1].Priority, bRendered, BGInfo[1].uScrollX, pRenderInfo->BGMaskClass[1]);
 	if (tm & SNESPPU_MASK_BG1)
-		_RenderBG8(pMain8, pMain, pRenderInfo->BGPlanes[0], (tmw&SNESPPU_MASK_BG1) ? &pBGWindow[0] : NULL, BGInfo[0].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG1, NULL, bBG3Pri ? &BG3Pri : NULL, BGInfo[0].Priority, bRendered, BGInfo[0].uScrollX, pRenderInfo->BGMaskClass[0]);
+		_RenderBG8(pMain8, pMain, composePlanes[0], (tmw&SNESPPU_MASK_BG1) ? &pBGWindow[0] : NULL, BGInfo[0].uBitDepth,  pMainAddSubMask, cgadsub & SNESPPU_MASK_BG1, NULL, bBG3Pri ? &BG3Pri : NULL, BGInfo[0].Priority, bRendered, BGInfo[0].uScrollX, pRenderInfo->BGMaskClass[0]);
 	if (!bRendered)
 		_ClearLinePlanar((SNMaskT *)pMain8, 8);
 	SNTARGET_END(BGDraw, _targetBGMain);
@@ -3088,18 +3264,18 @@ void SnesPPURender::RenderLine8(Int32 iLine, SnesRender8pInfoT *pRenderInfo)
 
 	// render bg layers to sub screen
 	if (ts & SNESPPU_MASK_BG4)
-		_RenderBG8(pSub8, pSub, pRenderInfo->BGPlanes[3], (tsw&SNESPPU_MASK_BG4) ? &pBGWindow[3] : NULL, BGInfo[3].uBitDepth, pSubAddSubMask, 1, NULL, NULL, BGInfo[3].Priority, bRendered, BGInfo[3].uScrollX, pRenderInfo->BGMaskClass[3]);
+		_RenderBG8(pSub8, pSub, composePlanes[3], (tsw&SNESPPU_MASK_BG4) ? &pBGWindow[3] : NULL, BGInfo[3].uBitDepth, pSubAddSubMask, 1, NULL, NULL, BGInfo[3].Priority, bRendered, BGInfo[3].uScrollX, pRenderInfo->BGMaskClass[3]);
 	if (ts & SNESPPU_MASK_BG3)
-		_RenderBG8(pSub8, pSub, pRenderInfo->BGPlanes[2], (tsw&SNESPPU_MASK_BG3) ? &pBGWindow[2] : NULL, BGInfo[2].uBitDepth, pSubAddSubMask, 1, &BG3Pri, NULL, BGInfo[2].Priority, bRendered, BGInfo[2].uScrollX, pRenderInfo->BGMaskClass[2]);
+		_RenderBG8(pSub8, pSub, composePlanes[2], (tsw&SNESPPU_MASK_BG3) ? &pBGWindow[2] : NULL, BGInfo[2].uBitDepth, pSubAddSubMask, 1, &BG3Pri, NULL, BGInfo[2].Priority, bRendered, BGInfo[2].uScrollX, pRenderInfo->BGMaskClass[2]);
 	if (ts & SNESPPU_MASK_BG2)
 		_RenderBG8(pSub8, pSub,
-			(uBGMode == 5 || uBGMode == 6) ? pRenderInfo->BGPlanes[3] : pRenderInfo->BGPlanes[1],
+			(uBGMode == 5 || uBGMode == 6) ? composePlanes[3] : composePlanes[1],
 			(tsw&SNESPPU_MASK_BG2) ? &pBGWindow[1] : NULL, BGInfo[1].uBitDepth,
 			pSubAddSubMask, 1, NULL, bBG3Pri ? &BG3Pri : NULL,
 			BGInfo[1].Priority, bRendered, BGInfo[1].uScrollX, pRenderInfo->BGMaskClass[(uBGMode == 5 || uBGMode == 6) ? 3 : 1]);
 	if (ts & SNESPPU_MASK_BG1)
 		_RenderBG8(pSub8, pSub,
-			(uBGMode == 5 || uBGMode == 6) ? pRenderInfo->BGPlanes[2] : pRenderInfo->BGPlanes[0],
+			(uBGMode == 5 || uBGMode == 6) ? composePlanes[2] : composePlanes[0],
 			(tsw&SNESPPU_MASK_BG1) ? &pBGWindow[0] : NULL, BGInfo[0].uBitDepth,
 			pSubAddSubMask, 1, NULL, bBG3Pri ? &BG3Pri : NULL,
 			BGInfo[0].Priority, bRendered, BGInfo[0].uScrollX, pRenderInfo->BGMaskClass[(uBGMode == 5 || uBGMode == 6) ? 2 : 0]);

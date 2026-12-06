@@ -7,7 +7,10 @@ CC=${CC:-cc}
 CXX=${CXX:-c++}
 SANITIZE=${ROMLAB_SANITIZE:-0}
 DIAGNOSTICS=${ROMLAB_DIAGNOSTICS:-0}
+GSU_BLOCKS=${ROMLAB_GSU_BLOCKS:-1}
 BG_CACHE=${ROMLAB_BG_CACHE:-1}
+BG_CACHE_OPT=${ROMLAB_BG_CACHE_OPT:-1}
+BG_CACHE_MODE2_NORMAL=${ROMLAB_BG_CACHE_MODE2_NORMAL:-1}
 BG_CHR_CACHE=${ROMLAB_BG_CHR_CACHE:-1}
 OBJ_CACHE=${ROMLAB_OBJ_CACHE:-1}
 BG_CACHE_WAYS=${ROMLAB_BG_CACHE_WAYS:-2}
@@ -17,6 +20,13 @@ TRACE_HANDLED_IO=${ROMLAB_TRACE_HANDLED_IO:-0}
 if [[ "$BG_CACHE" != 0 && "$BG_CACHE" != 1 ]]; then
     echo "ROMLAB_BG_CACHE must be 0 or 1" >&2
     exit 2
+fi
+if [[ ! "$BG_CACHE_OPT" =~ ^[01]$ || ! "$BG_CACHE_MODE2_NORMAL" =~ ^[01]$ ]]; then
+    echo "Mode 2 cache options must be 0 or 1" >&2; exit 2
+fi
+if [[ "$GSU_BLOCKS" != 0 && "$GSU_BLOCKS" != 1 ]]; then
+    echo "ROMLAB_GSU_BLOCKS must be 0 or 1" >&2
+    exit 1
 fi
 if [[ "$DIAGNOSTICS" != 0 && "$DIAGNOSTICS" != 1 && "$DIAGNOSTICS" != 2 ]]; then
     echo "ROMLAB_DIAGNOSTICS must be 0, 1 or 2" >&2
@@ -57,12 +67,15 @@ DEFS=(
     -DCODE_PLATFORM=1
     -DCODE_DEBUG=0
     -DCODE_PROFILE=0
+    -DSNGSU_CACHED_BLOCKS="$GSU_BLOCKS"
     -DSNDBG_LOG="$([[ "$DIAGNOSTICS" == 0 ]] && echo 0 || echo 1)"
     -DSNDBG_DEEP="$([[ "$DIAGNOSTICS" == 2 ]] && echo 1 || echo 0)"
     -DSNESTICLE_ROMLAB=1
     -DSNPPU_OBJ_CACHE="$OBJ_CACHE"
     -DSNPPU_BG_CHR_CACHE="$BG_CHR_CACHE"
     -DSNPPU_BG_CACHE="$BG_CACHE"
+    -DSNPPU_BG_CACHE_OPT="$BG_CACHE_OPT"
+    -DSNPPU_BG_CACHE_MODE2_NORMAL="$BG_CACHE_MODE2_NORMAL"
     -DSNPPU_BG_LINE_CACHE_WAYS="$BG_CACHE_WAYS"
     -DROMLAB_TRACE_HANDLED_IO="$TRACE_HANDLED_IO"
 )
@@ -153,20 +166,43 @@ CPP_SOURCES=(
     tools/romlab/romlab.cpp
 )
 
+# Independent translation units can compile concurrently; preserve link order
+# and wait for every compiler (including failures) before linking.
+jobs=${ROMLAB_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ROMLAB_JOBS must be a positive integer" >&2
+    exit 2
+fi
+if [[ -z "${ROMLAB_JOBS:-}" ]] && (( jobs > 4 )); then jobs=4; fi
+echo "[romlab] jobs=$jobs"
 OBJECTS=()
+pids=()
+failed=0
+reap_one() {
+    if ! wait "${pids[0]}"; then failed=1; fi
+    pids=("${pids[@]:1}")
+}
+launch() {
+    "$@" &
+    pids+=("$!")
+    if (( ${#pids[@]} >= jobs )); then reap_one; fi
+}
 for source in "${C_SOURCES[@]}"; do
     object="$BUILD/${source//\//_}.o"
-    "$CC" "${CFLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
+    launch "$CC" "${CFLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
         -c "$ROOT/$source" -o "$object"
     OBJECTS+=("$object")
 done
 
 for source in "${CPP_SOURCES[@]}"; do
     object="$BUILD/${source//\//_}.o"
-    "$CXX" "${CXXFLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
+    launch "$CXX" "${CXXFLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
         -c "$ROOT/$source" -o "$object"
     OBJECTS+=("$object")
 done
+
+while (( ${#pids[@]} )); do reap_one; done
+if (( failed )); then exit 1; fi
 
 "$CXX" "${LDFLAGS[@]}" "${OBJECTS[@]}" -lz -o "$TARGET"
 echo "OK -> $TARGET"

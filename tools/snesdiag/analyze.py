@@ -98,6 +98,40 @@ def analyze_lines(lines: Iterable[str]) -> Dict[str, object]:
                     perf_sum[key] += value
                     perf_count[key] += 1
                     perf_max[key] = max(perf_max[key], value)
+        elif tag == "[snes-perf-split]":
+            cpu = _tuple(payload, "avg-cpu/sync/no-sync", 3)
+            hdma = _tuple(payload, "avg-hdma/sync/no-sync", 3)
+            cgram = _tuple(payload, "cgram-fast/total", 2)
+            if cpu and hdma and cgram:
+                stats["perf_split_windows"] += 1
+                stats["hdma_paired_bytes"] += _uint(payload, "paired-bytes") or 0
+                for key in ("cgadd-fast", "group-bytes", "queue-only-syncs", "queue-only-avg"):
+                    value = _uint(payload, key)
+                    if value is not None:
+                        stats["split_" + key.replace("-", "_")] += value
+                if _uint(payload, "queue-only-syncs") is not None:
+                    stats["queue_split_windows"] += 1
+                for name, value in zip(
+                    ("split_cpu_total", "split_cpu_sync", "split_cpu_no_sync",
+                     "split_hdma_total", "split_hdma_sync", "split_hdma_no_sync",
+                     "hdma_cgram_fast_bytes", "hdma_cgram_total_bytes"),
+                    cpu + hdma + cgram,
+                ):
+                    stats[name] += value
+        elif tag == "[snes-gs]":
+            sizes = _tuple(payload, "frames/lines", 2)
+            costs = _tuple(payload, "avgcyc sync/copy/kick", 3)
+            if sizes and costs:
+                frames, lines = sizes
+                stats["gs_frames"] += frames
+                stats["gs_lines"] += lines
+                exact_ticks = _tuple(payload, "ticks-sync/copy/kick", 3)
+                for name, cost in zip(("sync", "copy", "kick"),
+                                      exact_ticks if exact_ticks else costs):
+                    stats["gs_" + name + "_ticks"] += cost if exact_ticks else cost * lines
+                stats["gs_exact_windows"] += int(exact_ticks is not None)
+                stats["gs_black_lines"] += _uint(payload, "black-lines") or 0
+                stats["gs_black_spans"] += _uint(payload, "black-spans") or 0
         elif tag == "[snes-sa1-hot]":
             calls = _tuple(payload, "advance/noadvance/samples", 3)
             times = _tuple(payload, "sample-cycles bus/step/irq", 3)
@@ -215,6 +249,30 @@ def render_text(report: Dict[str, object]) -> str:
                 f"{item['name']} avg {item['average_percent']:.1f}% max {item['max_percent']}%" for item in hotspots[:4]
             )
         )
+    if stats.get("perf_split_windows"):
+        n = stats["perf_split_windows"]
+        for group in ("cpu", "hdma"):
+            totals = [stats[f"split_{group}_{key}"] for key in ("total", "sync", "no_sync")]
+            share = 100 * totals[1] / totals[0] if totals[0] else 0
+            lines.append(f"{group.upper()} avg cycles total/nested PPU sync/no sync=" +
+                         "/".join(f"{v/n:.0f}" for v in totals) +
+                         f" (nested sync {share:.1f}%; not fully exclusive)")
+        total = stats["hdma_cgram_total_bytes"]
+        fast = stats["hdma_cgram_fast_bytes"]
+        lines.append(f"HDMA CGRAM fast/total={fast}/{total}" +
+                     (f" ({100*fast/total:.1f}%)" if total else ""))
+        lines.append(f"HDMA bytes admitted as a mapped pair={stats.get('hdma_paired_bytes', 0)}")
+        if stats.get("queue_split_windows"):
+            lines.append(f"HDMA CGADD direct={stats['split_cgadd_fast']} mapped group bytes={stats['split_group_bytes']}")
+            lines.append(f"PPU queue-only syncs={stats['split_queue_only_syncs']} avg ticks/frame={stats['split_queue_only_avg']/stats['queue_split_windows']:.0f}")
+    if stats.get("gs_frames"):
+        n = stats["gs_frames"]
+        lines.append("GS blend EE avg ticks/frame sync/copy/kick=" +
+                     "/".join(f"{stats['gs_'+key+'_ticks']/n:.0f}" for key in ("sync", "copy", "kick")) +
+                     " (not physical GS utilization; older sync counters estimated)")
+        if stats.get("gs_black_spans"):
+            lines.append(f"GS blank lines/spans={stats['gs_black_lines']}/{stats['gs_black_spans']} "
+                         f"({stats['gs_black_lines']/stats['gs_black_spans']:.1f} rows per span)")
     if stats.get("sa1_samples"):
         count = stats["sa1_samples"]
         lines.append(f"SA-1 sync advance/noadvance={stats['sa1_advance']}/{stats['sa1_noadvance']} samples={count}; mean sampled cycles bus/step/irq=" + "/".join(f"{stats[k]/count:.1f}" for k in ("sa1_bus_cycles", "sa1_step_cycles", "sa1_irq_cycles")))

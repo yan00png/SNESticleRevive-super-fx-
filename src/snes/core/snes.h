@@ -98,6 +98,26 @@ private:
 
 	// SuperFX / GSU (Star Fox, Yoshi's Island, etc.) -- core experimental
 	SNGSU		m_GSU;
+	Int32 m_nGSULineClock;
+	Int32 m_nGSULineLimit;
+    // Read-only ROM pages borrowed while GO is clear. Trap callbacks stay
+    // installed, so revocation is only a pointer clear per touched page.
+    Uint16 m_GSUIdleRomPages[64];
+    Uint32 m_nGSUIdleRomPages;
+    void RevokeGSUIdleRomPages();
+    // RAM pages can be borrowed only after the timed write buffer drains.
+    Uint16 m_GSUIdleRamPages[64];
+    Uint32 m_nGSUIdleRamPages;
+    void AdmitGSUIdleRamPage(Uint32 addr, Uint32 offset);
+    void RevokeGSUIdleRamPages();
+#if SNDBG_LOG
+    Uint32 m_uGSUJobTrace;
+    Uint32 m_uGSUBusTrace;
+    Uint32 m_uGSUIRQTrace;
+    void TraceGSUJob(const char *event);
+    void TraceGSUBus(const char *event, Uint32 addr);
+    Uint8 PeekGSUCode(Uint32 addr);
+#endif
 
 	// SA-1: independent state/memory/timing; CPU execution lands in phase 2.
 	SNSA1		m_SA1;
@@ -151,6 +171,7 @@ private:
 	static Uint8 SNCPU_TRAPFUNC Read4000(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  Write4000(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadSRAM(SNCpuT *pCpu, Uint32 uAddr);
+    static const Uint8 *BorrowCartVRAMSource(SNCpuT *pCpu, Uint32 addr, Uint32 bytes);
 	static void SNCPU_TRAPFUNC  WriteSRAM(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadDSP1(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  WriteDSP1(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
@@ -158,6 +179,8 @@ private:
 	static void SNCPU_TRAPFUNC  WriteOBC1(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadCX4(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  WriteCX4(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
+	static Uint8 SNCPU_TRAPFUNC ReadSuperFXROM(SNCpuT *pCpu, Uint32 uAddr);
+	static void SNCPU_TRAPFUNC WriteSuperFXROM(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadGSU(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  WriteGSU(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadSA1BWRAM(SNCpuT *pCpu, Uint32 uAddr);
@@ -171,6 +194,7 @@ private:
 
 	void	MapLoRom();
 	void	MapHiRom();
+	static void _MapSuperFXRom(SNCpuT *pCpu, Uint8 *pRom, Uint32 uRomBytes);
 	void	MapMem(struct SnesMemMapT *pMemMap);
 	void	MapMem(SNRomMappingE eRomMapping, Uint32 uFlags);
 	void	MapMemExLoRom(void);
@@ -186,6 +210,8 @@ private:
 	void	SyncSPC(Int32 uExtra = 0);
 	void	SyncPPU();
 	void	SyncSA1();
+	void SyncGSUTo(Int32 nClock);
+	void SyncGSU();
 	void	SyncSA1To(Int32 nClock);
 	void	RefreshSCPUIRQ();
 	Uint32	GetSCPUMasterClock() const;
@@ -196,6 +222,7 @@ private:
 	void	ExecuteLine();
 	void	ExecuteTimedSlice(Int32 nCycles, Int32 &nIRQCycles, Int32 &nLineClock);
     void    ExecuteWithIRQ(Int32 nCycles, Int32 &nIRQCycles);
+    Bool    TryExecuteGSUPoll();
     Bool    TryFastForwardSCPUPoll();
     Bool    TryExecuteSCPUIRAMPoll(Uint32 pc, const SNCpuBankT &bank);
     void    ExecuteCPU(Int32 nExecCycles);

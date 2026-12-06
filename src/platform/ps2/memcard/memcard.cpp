@@ -7,10 +7,12 @@
 #include <kernel.h>
 #include <libmc.h>
 #define NEWLIB_PORT_AWARE
+#include <io_common.h>
 #include <fileXio.h>
 #include <fileXio_rpc.h>
 #undef NEWLIB_PORT_AWARE
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -18,12 +20,36 @@
 #include "types.h"
 
 #include "memcard.h"
+#include "audio_log.h"
 
 static Uint8 _MemCard_IconData[]={
 #include "memcard_icon.inc"
 };
 
 static Bool _MemCard_bInitialized=FALSE;
+static int s_saveError = 0;
+
+int MemCardGetLastSaveError(void) { return s_saveError; }
+
+static Bool _MemCardIsPath(const char *path)
+{
+    return path && strlen(path) >= 4 && path[0] == 'm' &&
+           path[1] == 'c' && path[2] >= '0' && path[2] <= '7' &&
+           path[3] == ':';
+}
+
+/* The card driver can report a change on its first access. Directory open
+   is also a useful probe when the root has no normal stat entry. */
+static int _MemCardProbeDirectory(const char *path)
+{
+    int fd = fileXioDopen(path);
+    if (fd >= 0)
+    {
+        int closed = fileXioDclose(fd);
+        return closed < 0 ? closed : 0;
+    }
+    return fd;
+}
 
 /* PS2SDK extends the newlib errno table with EFORMAT. Keep the fallback
    for older SDK snapshots that expose the mcman result but not the name. */
@@ -44,8 +70,28 @@ MemCardStatusE MemCardGetStatus(Int32 iPort)
 
 	snprintf(Root, sizeof(Root), "mc%d:/", (int)iPort);
 	memset(&Status, 0, sizeof(Status));
-	Result = fileXioGetStat(Root, &Status);
-	printf("MemCard: status('%s') -> %d\n", Root, Result);
+    Result = fileXioGetStat(Root, &Status);
+    if (Result < 0)
+    {
+        int dirResult = _MemCardProbeDirectory(Root);
+        if (dirResult >= 0)
+            Result = 0;
+        else
+        {
+            /* Confirm after the first card detection, including EFORMAT.
+               Never propose formatting from a single transient failure. */
+            int second = fileXioGetStat(Root, &Status);
+            int secondDir = second >= 0 ? 0 : _MemCardProbeDirectory(Root);
+            if (second >= 0 || secondDir >= 0)
+                Result = 0;
+            else if (Result == -EFORMAT && second == -EFORMAT &&
+                     dirResult == -EFORMAT && secondDir == -EFORMAT)
+                Result = -EFORMAT;
+            else
+                Result = second == -EFORMAT ? -EIO : second;
+        }
+    }
+    DLog("[mc-status] path=%s result=%d", Root, Result);
 
 	if (Result >= 0)
 	{
@@ -94,10 +140,10 @@ Bool MemCardFormat(Int32 iPort)
    browser da BIOS (era por isso que o nome nao saia).  Cobre espaco,
    0-9, A-Z, a-z (o que o titulo usa); o resto vira '?' fullwidth.
    Retorna o numero de BYTES escritos (2 * num. de chars). */
-static int _TitleToSjis(unsigned char *pDst, const char *pSrc)
+static int _TitleToSjis(unsigned char *pDst, size_t nCapacity, const char *pSrc)
 {
 	int n = 0;
-	for (; *pSrc; pSrc++)
+	for (; *pSrc && (size_t)n + 2 < nCapacity; pSrc++)
 	{
 		unsigned char c = (unsigned char)*pSrc;
 		unsigned short sj;
@@ -114,13 +160,75 @@ static int _TitleToSjis(unsigned char *pDst, const char *pSrc)
 	return n;
 }
 
-int MemCardCreateSave(char *pDir, char *pTitle, Bool bForceWrite)
+static Bool _MemCardDirectoryExists(const char *pDir)
+{
+    struct stat st;
+    return stat(pDir, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static Bool _MemCardEnsureDirectory(const char *pDir)
+{
+    s_saveError = 0;
+    if (_MemCardIsPath(pDir))
+    {
+        if (!_MemCard_bInitialized)
+        {
+            s_saveError = -ENODEV;
+            return FALSE;
+        }
+        /* Use the same native IOP path as the file browser. Do not rely
+           on POSIX st_mode translation to recognise an existing MC folder. */
+        int opened = _MemCardProbeDirectory(pDir);
+        if (opened >= 0)
+            return TRUE;
+        char root[] = "mc0:/";
+        root[2] = pDir[2];
+        int rootProbe = _MemCardProbeDirectory(root);
+        if (rootProbe < 0)
+            rootProbe = _MemCardProbeDirectory(root);
+        int created = fileXioMkdir(pDir, 0777);
+        int verified = _MemCardProbeDirectory(pDir);
+        DLog("[mc-mkdir] path=%s before=%d root=%d mkdir=%d after=%d",
+             pDir, opened, rootProbe, created, verified);
+        if (created >= 0 || verified >= 0)
+            return TRUE;
+        if (created == -EFORMAT && rootProbe == -EFORMAT && verified == -EFORMAT)
+        {
+            s_saveError = -EFORMAT;
+            return FALSE;
+        }
+
+        /* Keep the existing stdio path as compatibility fallback. */
+        if (mkdir(pDir, 0777) == 0 || _MemCardDirectoryExists(pDir))
+            return TRUE;
+        s_saveError = created;
+        return FALSE;
+    }
+
+    if (_MemCardDirectoryExists(pDir) || mkdir(pDir, 0777) == 0)
+        return TRUE;
+    const int error = errno;
+    if (_MemCardDirectoryExists(pDir))
+        return TRUE;
+    s_saveError = -error;
+    DLog("[save-dir] failed path=%s errno=%d", pDir, error);
+    return FALSE;
+}
+
+static Bool _MemCardFileHasSize(const char *pPath, size_t bytes)
+{
+    struct stat st;
+    return stat(pPath, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size >= 0 && (size_t)st.st_size == bytes;
+}
+
+int MemCardCreateSave(const char *pDir, const char *pTitle, Bool bForceWrite)
 {
 	int icon_size;
 	char* icon_buffer;
 	mcIcon icon_sys;
 	char Path[256];
-	int mkRet;
+	Bool iconOK = TRUE;
 
 	static iconIVECTOR bgcolor[4] = {
 		{  68,  23, 116,  0 },
@@ -150,32 +258,20 @@ int MemCardCreateSave(char *pDir, char *pTitle, Bool bForceWrite)
 
 	if (!_MemCard_bInitialized)
 	{
-		printf("MemCard: CreateSave bail (mc not initialized)\n");
+		s_saveError = -ENODEV;
+		DLog("[save-dir] not initialized path=%s", pDir);
 		return -1;
 	}
 
-	/* mkdir() goes through iomanX -> mcman, which accepts paths of
-	   the form "mc0:/SNESticle". On a fresh card the directory does
-	   not exist and mkdir returns 0. On an already-populated card it
-	   returns -1 with errno=EEXIST, which is fine: the existing files
-	   will be overwritten below. */
-	mkRet = mkdir(pDir, 0777);
-	printf("MemCard: mkdir('%s') -> %d (errno=%d)\n",
-	       pDir, mkRet, mkRet < 0 ? errno : 0);
-
-	if (mkRet < 0 && errno != EEXIST)
+	if (!_MemCardEnsureDirectory(pDir))
 	{
-		if (!bForceWrite)
-		{
-			printf("MemCard: CreateSave bail (mkdir failed, no force)\n");
-			return -1;
-		}
+		return -1;
 	}
 
 	memset(&icon_sys, 0, sizeof(mcIcon));
-	strcpy((char *)icon_sys.head, "PS2D");
+	memcpy(icon_sys.head, "PS2D", 4);
 	/* Titulo em Shift-JIS fullwidth (obrigatorio no OSDSYS). */
-	_TitleToSjis((unsigned char *)&icon_sys.title, pTitle);
+	_TitleToSjis((unsigned char *)&icon_sys.title, sizeof(icon_sys.title), pTitle);
 	/* nlOffset = byte onde a 2a linha comeca.  "SNESticle Revive" = 16
 	   chars * 2 bytes = 32 bytes; nlOffset=32 (= fim do texto) deixa
 	   tudo numa LINHA SO' (2a linha vazia). */
@@ -189,24 +285,40 @@ int MemCardCreateSave(char *pDir, char *pTitle, Bool bForceWrite)
 	strcpy((char *)icon_sys.copy, "icon.icn");
 	strcpy((char *)icon_sys.del, "icon.icn");
 
-	sprintf(Path, "%s/icon.sys", pDir);
-	if (!MemCardWriteFile(Path, (Uint8 *)&icon_sys, sizeof(icon_sys)))
-	{
-		printf("MemCard: icon.sys write failed\n");
-		return -5;
-	}
+    /* Browser metadata is not a prerequisite for writing user data.
+       Repair missing/truncated metadata without rewriting valid icons. */
+    if (snprintf(Path, sizeof(Path), "%s/icon.sys", pDir) >= (int)sizeof(Path))
+        return -1;
+    if ((bForceWrite || !_MemCardFileHasSize(Path, sizeof(icon_sys))) &&
+        !MemCardWriteFile(Path, (Uint8 *)&icon_sys, sizeof(icon_sys)))
+        iconOK = FALSE;
 
-	icon_size = sizeof(_MemCard_IconData);
-	icon_buffer = (char *)_MemCard_IconData;
+    icon_size = sizeof(_MemCard_IconData);
+    icon_buffer = (char *)_MemCard_IconData;
+    if (snprintf(Path, sizeof(Path), "%s/icon.icn", pDir) >= (int)sizeof(Path))
+        return -1;
+    if ((bForceWrite || !_MemCardFileHasSize(Path, icon_size)) &&
+        !MemCardWriteFile(Path, (Uint8 *)icon_buffer, icon_size))
+        iconOK = FALSE;
 
-	sprintf(Path, "%s/icon.icn", pDir);
-	if (!MemCardWriteFile(Path, (Uint8 *)icon_buffer, icon_size))
-	{
-		printf("MemCard: icon.icn write failed\n");
-		return -6;
-	}
-	printf("MemCard: CreateSave OK\n");
-	return 0;
+    DLog("[save-dir] ready path=%s icons=%s", pDir, iconOK ? "ok" : "incomplete");
+    s_saveError = 0;
+    return 0;
+}
+
+Bool MemCardEnsureSaveDirectory(const char *pDir)
+{
+    if (!pDir || !*pDir)
+    {
+        s_saveError = -EINVAL;
+        return FALSE;
+    }
+    if (strlen(pDir) == strlen("mc0:/SNESticle") &&
+        pDir[0] == 'm' && pDir[1] == 'c' &&
+        pDir[2] >= '0' && pDir[2] <= '7' &&
+        !strcmp(pDir + 3, ":/SNESticle"))
+        return MemCardCreateSave(pDir, "SNESticle Revive", FALSE) == 0;
+    return _MemCardEnsureDirectory(pDir);
 }
 
 Bool MemCardCheckNewCard()
@@ -247,7 +359,7 @@ void MemCardInit()
 	_MemCard_bInitialized = TRUE;
 }
 
-/* All memcard I/O now goes through newlib stdio (fopen/fread/fwrite/
+/* Most memcard data I/O goes through newlib stdio (fopen/fread/fwrite/
    fclose). Once init_ps2_filesystem_driver() has run, mc paths of the
    form "mc0:/SNESticle/<rom>.srm" are handled by iomanX -> mcman.irx
    directly, which is the same path picodrive / OPL / uLE use and is
@@ -259,32 +371,95 @@ void MemCardInit()
    the partial / zero-byte reads we saw with fioRead on real hardware
    - which was the root cause of "save works but load does not". */
 
-Bool MemCardWriteFile(char *pPath, Uint8 *pData, Uint32 nBytes)
+/* Only fall back on an unsuccessful open, never after a partial write.
+   Native descriptors must use IOP flags (not newlib's O_* values). */
+static Bool _MemCardWriteNative(const char *path, const Uint8 *data, Uint32 bytes)
 {
-	FILE *fp;
-	size_t result;
+    int fd = fileXioOpen(path, FIO_O_WRONLY | FIO_O_CREAT | FIO_O_TRUNC, 0666);
+    if (fd < 0)
+    {
+        s_saveError = fd;
+        DLog("[mc-native-write] open path=%s result=%d", path, fd);
+        return FALSE;
+    }
+    Uint32 done = 0;
+    int error = 0;
+    while (done < bytes)
+    {
+        int count = fileXioWrite(fd, data + done, bytes - done);
+        if (count <= 0 || (Uint32)count > bytes - done)
+        {
+            error = count < 0 ? count : -EIO;
+            break;
+        }
+        done += (Uint32)count;
+    }
+    int closed = fileXioClose(fd);
+    s_saveError = error ? error : (closed < 0 ? closed : 0);
+    DLog("[mc-native-write] path=%s bytes=%u/%u close=%d error=%d",
+         path, (unsigned)done, (unsigned)bytes, closed, s_saveError);
+    return s_saveError == 0;
+}
 
-	if (!_MemCard_bInitialized)
-	{
-		printf("MemCard: Write skipped (not init): %s\n", pPath);
-		return FALSE;
-	}
+Bool MemCardWriteFile(const char *pPath, const Uint8 *pData, Uint32 nBytes)
+{
+    s_saveError = 0;
+    if (!_MemCard_bInitialized)
+    {
+        s_saveError = -ENODEV;
+        DLog("[save-write] not initialized path=%s", pPath);
+        return FALSE;
+    }
 
-	fp = fopen(pPath, "wb");
-	printf("MemCard: fopen-W('%s') -> %p\n", pPath, fp);
-	if (!fp)
-	{
-		printf("MemCard: Write FAIL open: %s (errno=%d)\n", pPath, errno);
-		return FALSE;
-	}
+    FILE *fp = fopen(pPath, "wb");
+    if (!fp)
+    {
+        s_saveError = errno ? -errno : -EIO;
+        DLog("[save-write] open failed path=%s errno=%d", pPath, -s_saveError);
+        if (_MemCardIsPath(pPath))
+            return _MemCardWriteNative(pPath, pData, nBytes);
+        return FALSE;
+    }
 
-	result = fwrite(pData, 1, nBytes, fp);
-	fflush(fp);
-	fclose(fp);
-	printf("MemCard: fwrite('%s') %u/%u%s\n",
-	       pPath, (unsigned)result, (unsigned)nBytes,
-	       (result == nBytes) ? "" : " <<< MISMATCH");
-	return (result == nBytes);
+    size_t result = fwrite(pData, 1, nBytes, fp);
+    int writeError = result != nBytes ? (errno ? -errno : -EIO) : 0;
+    int flushResult = fflush(fp);
+    if (!writeError && flushResult != 0)
+        writeError = errno ? -errno : -EIO;
+    int closeResult = fclose(fp);
+    if (!writeError && closeResult != 0)
+        writeError = errno ? -errno : -EIO;
+    s_saveError = writeError;
+    DLog("[save-write] path=%s bytes=%u/%u flush=%d close=%d error=%d",
+         pPath, (unsigned)result, (unsigned)nBytes, flushResult, closeResult, writeError);
+    return writeError == 0;
+}
+
+static Bool _MemCardReadNative(const char *path, Uint8 *data, Uint32 bytes)
+{
+    int fd = fileXioOpen(path, FIO_O_RDONLY, 0);
+    if (fd < 0)
+        return FALSE;
+    Uint8 *temporary = (Uint8 *)malloc(bytes ? bytes : 1);
+    Uint32 done = 0;
+    if (temporary)
+    {
+        while (done < bytes)
+        {
+            int count = fileXioRead(fd, temporary + done, bytes - done);
+            if (count <= 0 || (Uint32)count > bytes - done)
+                break;
+            done += (Uint32)count;
+        }
+    }
+    int closed = fileXioClose(fd);
+    Bool ok = temporary && done == bytes && closed >= 0;
+    if (ok)
+        memcpy(data, temporary, bytes);
+    free(temporary);
+    DLog("[mc-native-read] path=%s bytes=%u/%u close=%d ok=%d",
+         path, (unsigned)done, (unsigned)bytes, closed, (int)ok);
+    return ok;
 }
 
 Bool MemCardReadFile(char *pPath, Uint8 *pData, Uint32 nBytes)
@@ -305,14 +480,28 @@ Bool MemCardReadFile(char *pPath, Uint8 *pData, Uint32 nBytes)
 	printf("MemCard: fopen-R('%s') -> %p\n", pPath, fp);
 	if (!fp)
 	{
-		printf("MemCard: Read FAIL open: %s (errno=%d)\n", pPath, errno);
-		return FALSE;
+		DLog("[save-read] open failed path=%s errno=%d", pPath, errno);
+        if (_MemCardIsPath(pPath))
+            return _MemCardReadNative(pPath, pData, nBytes);
+        return FALSE;
 	}
 
-	result = fread(pData, 1, nBytes, fp);
-	fclose(fp);
-	printf("MemCard: fread('%s') %u/%u%s\n",
-	       pPath, (unsigned)result, (unsigned)nBytes,
-	       (result == nBytes) ? "" : " <<< MISMATCH");
-	return (result == nBytes);
+    /* A short/corrupt SRAM file must not partially overwrite the live
+       cartridge RAM before the caller attempts the legacy fallback. */
+    Uint8 *temporary = (Uint8 *)malloc(nBytes ? nBytes : 1);
+    if (!temporary)
+    {
+        fclose(fp);
+        return FALSE;
+    }
+    result = fread(temporary, 1, nBytes, fp);
+    int readError = ferror(fp);
+    int closeResult = fclose(fp);
+    Bool ok = result == nBytes && !readError && closeResult == 0;
+    if (ok)
+        memcpy(pData, temporary, nBytes);
+    free(temporary);
+    DLog("[save-read] path=%s bytes=%u/%u ok=%d",
+         pPath, (unsigned)result, (unsigned)nBytes, (int)ok);
+    return ok;
 }

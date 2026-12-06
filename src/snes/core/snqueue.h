@@ -42,8 +42,7 @@ public:
 		if (m_nCount < t_nSize)
 		{
 			SNQueueElementT *pElement = &m_Elements[m_iTail];
-			if (++m_iTail == t_nSize)
-				m_iTail = 0;
+			m_iTail = Next(m_iTail);
 			m_nCount++;
 
 			// enqueue write
@@ -58,14 +57,51 @@ public:
 		}
 	}
 
+    // All-or-nothing admission for a pair of writes to one raster port.
+    // Never partially enqueue: the caller must fall back in bus order.
+    inline Bool EnqueuePair(Uint32 cycle, Uint32 addr, Uint8 low, Uint8 high)
+    {
+        if (m_nCount > t_nSize - 2) return FALSE;
+        SNQueueElementT *first = &m_Elements[m_iTail];
+        m_iTail = Next(m_iTail);
+        SNQueueElementT *second = &m_Elements[m_iTail];
+        m_iTail = Next(m_iTail);
+        first->uCycle = second->uCycle = cycle;
+        first->uAddr = second->uAddr = (Uint16)addr;
+        first->uData = low;
+        second->uData = high;
+        m_nCount += 2;
+        return TRUE;
+    }
+
+    // Admission of an entire mapped HDMA group, with distinct register
+    // offsets. No partial enqueue on overflow or invalid group length.
+    inline Bool EnqueueHDMAGroup(Uint32 cycle, Uint32 base,
+                                 const Uint8 *offsets, const Uint8 *data,
+                                 Uint32 count)
+    {
+        if ((count != 2 && count != 4) || m_nCount > t_nSize - (Int32)count)
+            return FALSE;
+        Int32 tail = m_iTail;
+        for (Uint32 i = 0; i < count; ++i) {
+            SNQueueElementT &e = m_Elements[tail];
+            e.uCycle = cycle;
+            e.uAddr = (Uint16)(base + offsets[i]);
+            e.uData = data[i];
+            tail = Next(tail);
+        }
+        m_iTail = tail;
+        m_nCount += count;
+        return TRUE;
+    }
+
 	inline SNQueueElementT	*Dequeue(Uint32 uCycle)
 	{
 		// dequeue element only if it is earlier than cycle time given
 		if (m_nCount > 0 && (uCycle > m_Elements[m_iHead].uCycle))
 		{
 			SNQueueElementT *pElement = &m_Elements[m_iHead];
-			if (++m_iHead == t_nSize)
-				m_iHead = 0;
+			m_iHead = Next(m_iHead);
 			m_nCount--;
 			return pElement;
 		}
@@ -77,8 +113,7 @@ public:
 		if (m_nCount > 0 && (uCycle >= m_Elements[m_iHead].uCycle))
 		{
 			SNQueueElementT *pElement = &m_Elements[m_iHead];
-			if (++m_iHead == t_nSize)
-				m_iHead = 0;
+			m_iHead = Next(m_iHead);
 			m_nCount--;
 			return pElement;
 		}
@@ -90,8 +125,7 @@ public:
 		if (m_nCount > 0)
 		{
 			SNQueueElementT *pElement = &m_Elements[m_iHead];
-			if (++m_iHead == t_nSize)
-				m_iHead = 0;
+			m_iHead = Next(m_iHead);
 			m_nCount--;
 			return pElement;
 		}
@@ -99,6 +133,14 @@ public:
 	}
 
 private:
+    static inline Int32 Next(Int32 index)
+    {
+        // Both production queues are powers of two. Keep the generic
+        // non-power-of-two template semantics for any other instantiation.
+        if ((t_nSize & (t_nSize - 1)) == 0)
+            return (index + 1) & (t_nSize - 1);
+        return index + 1 == t_nSize ? 0 : index + 1;
+    }
     Int32			m_iHead;	// current read position within write queue
     Int32			m_iTail;	// current write position within write queue
 	Int32           m_nCount;
