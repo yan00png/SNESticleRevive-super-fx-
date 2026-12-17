@@ -185,7 +185,7 @@ static void TestCHR()
     static Uint16 vram[0x8000];
     for (unsigned i=0;i<0x8000;++i) vram[i]=(Next()%4==0)?0:(Uint16)Next();
     unsigned cases=0;
-    for (unsigned depth=2; depth<=4; depth+=2)
+    for (unsigned depth=2; depth<=8; depth*=2)
     for (unsigned run=0; run<8192; ++run) {
         const unsigned base=(Next()&7)*0x1000u;
         const unsigned scroll=Next()&7;
@@ -208,9 +208,10 @@ static void TestCHR()
                 tiles[i].uOffsetY=(scroll==0)?(Next()&7):0; }
             const SnesRenderTileT &t=tiles[i];
             const unsigned row=(base+t.uTile*depth*4+((scroll+t.uOffsetY)^((t.uFlip&2)?7:0)))&0x7fff;
-            const unsigned planes[4]={unsigned(vram[row]&255),unsigned(vram[row]>>8),unsigned(vram[(row+8)&0x7fff]&255),unsigned(vram[(row+8)&0x7fff]>>8)};
+            unsigned planes[8]={};
+            for(unsigned j=0;j<depth/2;++j) { unsigned w=vram[(row+j*8)&0x7fff]; planes[j*2]=w&255; planes[j*2+1]=w>>8; }
             Uint8 pix[8], mask=0;
-            const unsigned pal=(t.uPal&7)*(1u<<depth)+(depth==2?palBase*32:0);
+            const unsigned pal=depth==8?0:(t.uPal&7)*(1u<<depth)+(depth==2?palBase*32:0);
             for (unsigned x=0;x<8;++x) {
                 unsigned color=0, bit=(t.uFlip&1)?x:7-x;
                 for (unsigned p=0;p<depth;++p) color|=((planes[p]>>bit)&1)<<p;
@@ -218,10 +219,11 @@ static void TestCHR()
                 pix[x]=(Uint8)(pal|color);
             }
             expectedMask[i]=mask; expectedMask[48+i]=(t.uPal&8)?mask:0;
-            if(mask) std::memcpy(expected+i*8,pix,8);
+            if(mask || depth==8) std::memcpy(expected+i*8,pix,8);
         }
         if(depth==2) _FetchCHR2_64(vram,base,tiles,count,scroll,data,masks,_SnesPPU_Tile2PalLookup64[palBase]);
-        else _FetchCHR4_64(vram,base,tiles,count,scroll,data,masks);
+        else if(depth==4) _FetchCHR4_64(vram,base,tiles,count,scroll,data,masks);
+        else _FetchCHR8_64(vram,base,tiles,count,scroll,data,masks);
         Check(!std::memcmp(data,expected,sizeof(data)),"CHR palette/pixels/guards");
         Check(!std::memcmp(masks,expectedMask,sizeof(masks)),"CHR opacity/priority/guards");
         ++cases;
@@ -247,6 +249,55 @@ static void TestMap()
         Check(!std::memcmp(out,expected,sizeof(out)),"map decode / row wrap / guards"); ++cases;
     }
     std::printf("Tilemap: %u cases PASS\n",cases);
+}
+static void TestLargeMapAndOffset()
+{
+    static Uint16 map[4][1024]; SnesPPUScreenT *screens[4];
+    for (unsigned s=0; s<4; ++s) {
+        screens[s]=(SnesPPUScreenT*)map[s];
+        for (auto &word:map[s]) word=(Uint16)Next();
+    }
+    unsigned largeCases=0, offsetCases=0;
+    for (unsigned start=0; start<4096; ++start)
+    for (unsigned count: {1u,2u,3u,17u,32u,33u,34u})
+    {
+        for (unsigned phase=0; phase<4; ++phase)
+        {
+            SnesRenderTileT out[35], expected[35];
+            memset(out,0xa5,sizeof(out)); memset(expected,0xa5,sizeof(expected));
+            for (unsigned i=0; i<count; ++i)
+            {
+                const unsigned half=(phase&1)+i;
+                const unsigned column=(start&31)+(half>>1);
+                const unsigned addr=(start&~31u) ^ ((column>>5)&1u)*1024u;
+                const unsigned word=map[(addr>>10)&3][(addr&1023)|(column&31)];
+                const unsigned flip=word>>14;
+                const unsigned x=(half&1)^(flip&1), y=((phase>>1)^(flip>>1))&1;
+                expected[i].uTile=(word&1023)+x+16*y;
+                expected[i].uPal=(word>>10)&15;
+                expected[i].uFlip=flip;
+                expected[i].uOffsetY=0;
+            }
+            _FetchBG16x16(start,out,count,screens,phase);
+            Check(!memcmp(out,expected,sizeof(out)),"16x16 map/half/guards"); ++largeCases;
+        }
+        for (unsigned stream=0; stream<2; ++stream)
+        {
+            Uint16 out[72], expected[72];
+            memset(out,0xa5,sizeof(out)); memset(expected,0xa5,sizeof(expected));
+            expected[stream]=0;
+            unsigned total=0;
+            for (unsigned i=1; i<count; ++i) {
+                const unsigned column=(start&31)+i-1;
+                const unsigned addr=(start&~31u) ^ ((column>>5)&1u)*1024u;
+                const unsigned word=map[(addr>>10)&3][(addr&1023)|(column&31)];
+                expected[stream+2*i]=(Uint16)word; total|=word;
+            }
+            Check(_FetchOffset(start,out+stream,count,screens)==total,"OPT combined flags");
+            Check(!memcmp(out,expected,sizeof(out)),"OPT stream wrap / other stream / guards"); ++offsetCases;
+        }
+    }
+    printf("16x16 map: %u cases; OPT stream: %u cases PASS\n",largeCases,offsetCases);
 }
 static void TestMasks()
 {
@@ -465,4 +516,4 @@ static void TestRound12()
 int main() {
     TestOptDependencies();
     TestMode2DependencyMemo();
-    TestOffset8(); InitLookup(); TestCHR(); TestMap(); TestMasks(); TestMosaicAndKey(); TestUniformCachedMasks(); TestPaletteGroups(); TestMode7Compose(); TestRound12(); }
+    TestOffset8(); InitLookup(); TestCHR(); TestMap(); TestLargeMapAndOffset(); TestMasks(); TestMosaicAndKey(); TestUniformCachedMasks(); TestPaletteGroups(); TestMode7Compose(); TestRound12(); }

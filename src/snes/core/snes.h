@@ -27,6 +27,7 @@ extern "C" {
 
 #include "sndsp1.h"
 #include "sndsp2.h"
+#include "sndsp3.h"
 #include "sndsp4.h"
 #include "snobc1.h"
 #include "sncx4.h"
@@ -34,6 +35,12 @@ extern "C" {
 #include "snsa1.h"
 #include "snsdd1.h"
 #include "snsrtc.h"
+#include "snspc7110.h"
+#include "snrtc4513.h"
+#include "snmsu1.h"
+#include "snst011.h"
+#include "snst010.h"
+#include "snst018.h"
 
 #define SNES_RAMSIZE  0x20000
 #define SNES_SRAMSIZE (256 * 1024)
@@ -54,6 +61,14 @@ public:
 
     void 	SetRom(class Emu::Rom *pRom);
     void	SetSnesRom(SnesRom *pRom);
+    bool LoadST011Firmware(const Uint8 *data, size_t size) {
+        return m_pRom && (m_pRom->m_Flags&SNROM_FLAG_ST011) && m_ST011.Load(data,size);
+    }
+    bool LoadST018Firmware(const Uint8 *data, size_t size) {
+        return m_pRom && (m_pRom->m_Flags&SNROM_FLAG_ST018) && m_ST018.Load(data,size);
+    }
+    bool AttachMSU1(const char *stem){return m_MSU1.Attach(stem);}
+    bool HasMSU1() const{return m_MSU1.Enabled();}
     void	Reset();
     void	SoftReset();
 	void	ExecuteFrame(Emu::SysInputT *pInput, class CRenderSurface *pTarget, class CMixBuffer *pSound, ModeE eMode);
@@ -88,7 +103,8 @@ private:
 #if SNES_DSP1
 	SNDSP1		m_DSP1;
 	SNDSP2		m_DSP2;
-	// DSP-4 (Top Gear 3000): HLE self-contained, sem firmware.
+    SNDSP3 m_DSP3;
+	// DSP-4 (Top Gear 3000), self-contained HLE.
 	SNDSP4		m_DSP4;
 #endif
 
@@ -124,7 +140,17 @@ private:
 	Bool		m_bSA1;
 
 	SNSDD1		m_SDD1;
-	Bool		m_bSDD1;
+	Bool        m_bSDD1;
+    Bool        m_bSPC7110;
+    SNSPC7110::Chip m_SPC7110;
+    SNSPC7110::RTC4513 m_RTC4513;
+    SNMSU1 m_MSU1;
+    void RemapSPC7110(unsigned groups=7);
+    static Uint8 SNCPU_TRAPFUNC ReadSufamiRAM(SNCpuT *,Uint32);
+    static void SNCPU_TRAPFUNC WriteSufamiRAM(SNCpuT *,Uint32,Uint8);
+    static Uint8 SNCPU_TRAPFUNC ReadSPC7110Stream(SNCpuT *, Uint32);
+    static Uint8 SNCPU_TRAPFUNC ReadSPC7110SRAM(SNCpuT *, Uint32);
+    static void SNCPU_TRAPFUNC WriteSPC7110SRAM(SNCpuT *, Uint32, Uint8);
 
 	SNSRTC		m_SRTC;
 	Bool		m_bSRTC;
@@ -138,7 +164,8 @@ private:
 
 	Uint32		m_uSramSize;
 
-	/* Pilotwings rewrites the H/V timer while a scanline is already running.
+	/* Pilotwings and DSP-4 racing software rewrite the H/V timer while
+	   a scanline is already running.
 	   These fields are transient scheduler state and are intentionally not
 	   part of save states. */
 	Bool		m_bDynamicHVIRQ;
@@ -175,6 +202,17 @@ private:
 	static void SNCPU_TRAPFUNC  WriteSRAM(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadDSP1(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  WriteDSP1(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
+    SNST010::RasterCache m_ST010Raster;
+    SNST011 m_ST011;
+    SNST018 m_ST018;
+    static Uint8 SNCPU_TRAPFUNC ReadST010(SNCpuT *pCpu, Uint32 uAddr);
+    static void SNCPU_TRAPFUNC WriteST010(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
+    static Uint8 SNCPU_TRAPFUNC ReadST010Port(SNCpuT *pCpu, Uint32 uAddr);
+    static void SNCPU_TRAPFUNC WriteST010Port(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
+#if SNDBG_LOG
+    Uint32 m_ST010Unimplemented;
+    bool m_SETALoggedFault=false;
+#endif
 	static Uint8 SNCPU_TRAPFUNC ReadOBC1(SNCpuT *pCpu, Uint32 uAddr);
 	static void SNCPU_TRAPFUNC  WriteOBC1(SNCpuT *pCpu, Uint32 uAddr, Uint8 uData);
 	static Uint8 SNCPU_TRAPFUNC ReadCX4(SNCpuT *pCpu, Uint32 uAddr);
@@ -224,6 +262,10 @@ private:
     void    ExecuteWithIRQ(Int32 nCycles, Int32 &nIRQCycles);
     Bool    TryExecuteGSUPoll();
     Bool    TryFastForwardSCPUPoll();
+    Bool    TryFastForwardWRAMPoll();
+    Bool    TryExecuteBlockMove(Uint32 pc, const SNCpuBankT &bank);
+    Bool    TryExecuteAPUPoll(Uint32 pc, const SNCpuBankT &bank);
+    Bool    TryFastForwardLoadPoll(Uint32 pc, const SNCpuBankT &bank);
     Bool    TryExecuteSCPUIRAMPoll(Uint32 pc, const SNCpuBankT &bank);
     void    ExecuteCPU(Int32 nExecCycles);
 };

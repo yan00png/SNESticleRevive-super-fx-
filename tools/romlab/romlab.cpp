@@ -1,3 +1,4 @@
+#include "../setatest/fixture.h"
 /*
  * SNESticle ROM Lab - deterministic whole-core host runner.
  *
@@ -23,6 +24,9 @@
 #include "pixelformat.h"
 #include "rendersurface.h"
 #include "snes.h"
+#include "sntiming.h"
+#include "snperipheral.h"
+#include "snsufami.h"
 extern "C" {
 #include "sncpu_c.h"
 #include "snspc_c.h"
@@ -52,11 +56,17 @@ extern "C" void DLog(const char *format, ...)
 }
 
 extern Bool g_RomLabSCPUPollFastPath;
+extern Bool g_RomLabWRAMPollFastPath;
+extern Uint64 g_RomLabWRAMPollSkipped;
+extern Uint64 g_RomLabBlockMoveBytes;
+extern Uint64 g_RomLabAPUPollReads;
 extern Uint64 g_RomLabSCPUPollSkipped;
 extern Uint64 g_RomLabSCPUPollExecuted;
 
 extern Bool SnesPPUCheckOffset8Row();
 extern Bool g_RomLabOptCache;
+extern Bool g_RomLabEarlyBGCache;
+extern Uint32 g_RomLabEarlyBGHits, g_RomLabBGMapReloads;
 extern Uint32 g_RomLabOptHits, g_RomLabOptStores, g_RomLabNormalMode2Hits, g_RomLabOptMapHits, g_RomLabOptMapBypass;
 
 namespace {
@@ -290,7 +300,7 @@ static bool WritePPM(const std::filesystem::path &path,
 static bool DumpArtifacts(const Options &options, const char *label,
                           uint64_t index, const SnesStateT &state,
                           const std::vector<uint8_t> &video,
-                          std::string *error)
+                          bool restorable, std::string *error)
 {
     if (options.DumpDirectory.empty())
         return true;
@@ -307,7 +317,7 @@ static bool DumpArtifacts(const Options &options, const char *label,
              (unsigned long long)index);
     std::filesystem::path directory(options.DumpDirectory);
     if (!RomLabStateIO::SaveRawState(
-            (directory / (std::string(base) + ".state")).string(),
+            (directory / (std::string(base) + (restorable ? ".state" : ".snapshot"))).string(),
             state, error))
         return false;
     if (!video.empty() && !WritePPM(
@@ -461,7 +471,7 @@ static RunResult RunOnce(SnesRom &rom, const Options &options,
                 }
                 if (firstDivergence &&
                     !DumpArtifacts(options, "divergence", index,
-                                   *result.FinalState, video, error))
+                                   *result.FinalState, video, true, error))
                     return result;
                 if (!options.ContinueOnDivergence)
                     break;
@@ -548,7 +558,6 @@ static int RunCommand(const Options &options)
         return 1;
     }
     RomLabStateIO::RomIdentity identity = RomLabStateIO::Identify(rom);
-
     InputMovie movie;
     if (!options.InputPath.empty() && !movie.Load(options.InputPath, &error))
     {
@@ -634,7 +643,7 @@ static int RunCommand(const Options &options)
     if (!result.Diverged && !options.DumpDirectory.empty() &&
         result.FinalState && !result.Records.empty() &&
         !DumpArtifacts(options, "final", result.Records.back().Index,
-                       *result.FinalState, result.LastVideo, &error))
+                       *result.FinalState, result.LastVideo, true, &error))
     {
         if (trace) fclose(trace);
         fprintf(stderr, "ROM Lab: %s\n", error.c_str());
@@ -776,6 +785,399 @@ static std::vector<uint8_t> BuildSelfTestRom()
         rom[vector + 1] = 0x80;
     }
     return rom;
+}
+
+static bool CheckST010Bus()
+{
+    auto image=BuildSelfTestRom();
+    image.resize(0x100000,0);
+    auto *header=(SNRomInfoT *)&image[0x7fc0];
+    memset(header->Title,' ',sizeof(header->Title));
+    memcpy(header->Title,"ST010 TEST",10);
+    header->RomType=0xf6; header->RomSize=0x0a; header->SRAMSize=0;
+    image[0x7fbf]=1; image[0x80000]=0x9d;
+    CMemFileIO file;
+    file.Open(image.data(),(Uint32)image.size());
+    SnesRom rom;
+    if(rom.LoadRom(&file)!=Emu::Rom::LOADERROR_NONE ||
+       !(rom.m_Flags & SNROM_FLAG_ST010) ||
+       (rom.m_Flags & SNROM_FLAG_DSP2) || rom.GetSRAMBytes()!=4096) return false;
+    SnesSystem system;
+    system.SetSnesRom(&rom); system.Reset();
+    SNCpuT *cpu=system.GetCpu();
+    // RAM is mirrored throughout all physical windows; the port is separate.
+    SNCPUWrite8(cpu,0x680000,0xfd); SNCPUWrite8(cpu,0xe81001,0xff);
+    SNCPUWrite8(cpu,0x6f0002,7); SNCPUWrite8(cpu,0xef7003,0);
+    SNCPUWrite8(cpu,0xe70000,0x01);
+    if(SNCPURead8(cpu,0x600000)!=0x80 || SNCPURead8(cpu,0xe80000)!=0xfd) return false;
+    SNCPUWrite8(cpu,0x680020,6);
+    if(SNCPURead8(cpu,0xef7020)!=6 || SNCPURead8(cpu,0x680010)!=0) return false;
+    auto saved=std::make_unique<SnesStateT>();
+    system.SaveState(saved.get());
+    auto multiply=[&]() {
+        SNCPUWrite8(cpu,0xef7021,0x80);
+        return SNCPURead8(cpu,0xe80010)==0xd6 && SNCPURead8(cpu,0x680011)==0xff &&
+               SNCPURead8(cpu,0x680012)==0xff && SNCPURead8(cpu,0x680013)==0xff &&
+               SNCPURead8(cpu,0x680020)==0 && SNCPURead8(cpu,0x680021)==0;
+    };
+    if(!multiply() || !system.RestoreState(saved.get()) || !multiply()) return false;
+    // ROM at the high half is not hidden by the generic SRAM overlay.
+    SNCPUWrite8(cpu,0x708000,0x32);
+    if(SNCPURead8(cpu,0x708000)!=0x9d || SNCPURead8(cpu,0x680000)!=0xfd) return false;
+    auto stWrite=[&](unsigned a, uint16_t v) {
+        SNCPUWrite8(cpu,0x680000+a,Uint8(v));
+        SNCPUWrite8(cpu,0xe80000+a+1,Uint8(v>>8));
+    };
+    auto stRead=[&](unsigned a) {
+        return unsigned(SNCPURead8(cpu,0x6f0000+a)) |
+               (unsigned(SNCPURead8(cpu,0xef0000+a+1))<<8);
+    };
+    stWrite(0,100); stWrite(2,100); stWrite(0x20,0x8004);
+    if(stRead(0x10)!=136 || stRead(0x20)!=0) return false;
+    // Driver waypoint transition at zero displacement.
+    for(unsigned a=0xc0;a<=0xe0;a+=2) stWrite(a,0);
+    stWrite(0xcc,0x8000); stWrite(0xde,0x345); stWrite(0xe0,0x8123);
+    stWrite(0x20,0x8005);
+    if(stRead(0xc0)!=0x345 || stRead(0xc2)!=0x123 ||
+       stRead(0xda)!=0xffff || stRead(0xdc)!=8 || stRead(0x20)!=0) return false;
+    // ST011 and ST018 use separate firmware backends and protocol states.
+    image.resize(0x80000); header=(SNRomInfoT *)&image[0x7fc0];
+    header->RomSize=9;
+    CMemFileIO file2; file2.Open(image.data(),(Uint32)image.size());
+    SnesRom st011;
+    if(st011.LoadRom(&file2)!=Emu::Rom::LOADERROR_NONE ||
+       !(st011.m_Flags & SNROM_FLAG_ST011) || (st011.m_Flags & SNROM_FLAG_ST010)) return false;
+    system.SetSnesRom(&st011);
+    const auto nec=SETATest::NEC();
+    if(!system.LoadST011Firmware(nec.data(),nec.size())) return false;
+    system.Reset();
+    if(SNCPURead8(cpu,0x600001)!=0x80 || SNCPURead8(cpu,0xe00000)!=0x34) return false;
+    system.SaveState(saved.get());
+    if(SNCPURead8(cpu,0x600000)!=0x12 || SNCPURead8(cpu,0x600001)!=0x84 ||
+       SNCPURead8(cpu,0x6807fe)!=0x34 ||
+       !system.RestoreState(saved.get()) || SNCPURead8(cpu,0x600000)!=0x12) return false;
+    // ST011 RAM is not allowed to trigger ST010 command HLE.
+    SNCPUWrite8(cpu,0x680020,4); SNCPUWrite8(cpu,0xe80021,0x80);
+    if(SNCPURead8(cpu,0x680020)!=4 || SNCPURead8(cpu,0x680021)!=0x80) return false;
+    header->RomType=0xf5; image[0x7fbf]=2;
+    CMemFileIO file3; file3.Open(image.data(),(Uint32)image.size());
+    SnesRom st018;
+    if(st018.LoadRom(&file3)!=Emu::Rom::LOADERROR_NONE ||
+       !(st018.m_Flags & SNROM_FLAG_ST018)) return false;
+    system.SetSnesRom(&st018);
+    const auto arm=SETATest::ARM();
+    if(!system.LoadST018Firmware(arm.data(),arm.size())) return false;
+    system.Reset();
+    if(SNCPURead8(cpu,0x003804)!=0x84) return false;
+    SNCPUWrite8(cpu,0x803802,0x42);
+    if(SNCPURead8(cpu,0x003804)!=0x85) return false;
+    system.SaveState(saved.get());
+    if(SNCPURead8(cpu,0x803800)!=0x43 || !system.RestoreState(saved.get()) ||
+       SNCPURead8(cpu,0x003800)!=0x43) return false;
+    SNCPUWrite8(cpu,0x003804,1);
+    if(SNCPURead8(cpu,0x803804)!=0) return false;
+    SNCPUWrite8(cpu,0x803804,0);
+    if(SNCPURead8(cpu,0x003804)!=0x84) return false;
+    system.SetSnesRom(NULL);
+    return true;
+}
+
+static bool CheckDSP3Bus()
+{
+    auto image=BuildSelfTestRom();
+    image.resize(0x100000,0);
+    image[0]=0xa6;
+    auto *header=(SNRomInfoT *)&image[0x7fc0];
+    memset(header->Title,' ',sizeof(header->Title));
+    const unsigned char title[]={'S','D',0xb6,0xde,0xdd,0xc0,0xde,0xd1,'G','X'};
+    memcpy(header->Title,title,sizeof(title));
+    header->RomType=5;header->RomSize=10;header->SRAMSize=3;
+    CMemFileIO file;file.Open(image.data(),(Uint32)image.size());
+    SnesRom rom;
+    if(rom.LoadRom(&file)!=Emu::Rom::LOADERROR_NONE ||
+       !(rom.m_Flags&SNROM_FLAG_DSP3) || (rom.m_Flags&SNROM_FLAG_DSP1)) return false;
+    SnesSystem system;
+    system.SetSnesRom(&rom);system.Reset();
+    SNCpuT *cpu=system.GetCpu();
+    auto w=[&](unsigned n){SNCPUWrite8(cpu,0x208000,Uint8(n));};
+    auto ww=[&](unsigned n){w(n);SNCPUWrite8(cpu,0xbfbfff,Uint8(n>>8));};
+    auto r=[&](){return unsigned(SNCPURead8(cpu,0xa08000));};
+    auto sr=[&](){return SNCPURead8(cpu,0x3fffff);};
+    if(sr()!=0x84 || SNCPURead8(cpu,0xc08000)!=0xa6) return false;
+    SNCPUWrite8(cpu,0xa0c000,0x27);if(sr()!=0x84)return false;
+    w(0x38);ww(2);ww(2);
+    if(sr()!=0xc0)return false;
+    ww(0x0828);w(1);
+    if(sr()!=0xd0)return false;
+    auto saved=std::make_unique<SnesStateT>();
+    system.GetSRAM()[7]=0x62;system.SaveState(saved.get());
+    auto finish=[&](){
+        w(0);
+        return sr()==0x80&&r()==0x41&&sr()==0x90&&r()==0&&
+               r()==0x42&&r()==0&&sr()==0x84;
+    };
+    if(!finish() || !system.RestoreState(saved.get()) || system.GetSRAM()[7]!=0x62 ||
+       !finish()) return false;
+    saved->SRam[SNStateDSP3Offset]^=1;
+    if(system.RestoreState(saved.get()))return false;
+    system.SoftReset();if(sr()!=0x84)return false;
+    system.SetSnesRom(NULL);
+    return true;
+}
+
+static bool CheckSPC7110Bus()
+{
+    const auto boot=BuildSelfTestRom();
+    // Both non-RTC board sizes and the larger RTC cartridge.
+    for(unsigned dataBanks: {1u,2u,4u}) {
+        std::vector<uint8_t> image((1+dataBanks)<<20,0);
+        memcpy(image.data()+0x8000,boot.data(),boot.size());
+        auto *header=(SNRomInfoT *)&image[0xffc0];
+        memset(header->Title,' ',sizeof(header->Title));
+        memcpy(header->Title,"SPC7110 SYNTHETIC",17);
+        header->RomMakeup=0x3a;header->RomType=dataBanks==4?0xf9:0xf5;
+        header->RomSize=dataBanks==1?11:dataBanks==2?12:13;
+        header->SRAMSize=3;
+        image[0xffbf]=0;
+        for(unsigned b=0;b<dataBanks;++b) image[((1+b)<<20)+0x500]=uint8_t(0x41+b);
+        const uint8_t compressed[]={0x68,0x91,0x36,0x15,0xf8,0xbf,0x42,0x35,0x2f,0x67,0x3d,0xb7,0xaa,0x05,0xb4,0xf7,
+            0x70,0x7a,0x26,0x20,0xea,0x58,0x2c,0x09,0x61,0x00,0xc5,0x00,0x8c,0x6f,0xff,0xd1,0x42,0x9d,0xee,0x7f,
+            0x72,0x87,0xdf,0xd6,0x5f,0x92,0x65,0,0};
+        image[0x100002]=1;
+        memcpy(image.data()+0x100100,compressed,sizeof compressed);
+        CMemFileIO file;file.Open(image.data(),Uint32(image.size()));
+        SnesRom rom;if(rom.LoadRom(&file)!=Emu::Rom::LOADERROR_NONE||
+            !(rom.m_Flags&SNROM_FLAG_SPC7110)||(rom.m_Flags&SNROM_FLAG_ST018)||
+            bool(rom.m_Flags&SNROM_FLAG_SPC7110_RTC)!=(dataBanks==4)||
+            rom.m_eMapping!=SNROM_MAPPING_HIROM||rom.GetSRAMBytes()!=8192) return false;
+        SnesSystem system;system.SetSnesRom(&rom);system.Reset();
+        SNCpuT *cpu=system.GetCpu();
+        auto w=[&](unsigned a,unsigned v){SNCPUWrite8(cpu,a,Uint8(v));};
+        auto r=[&](unsigned a){return SNCPURead8(cpu,a);};
+        if(r(0xc08000)!=0x78||r(0x008000)!=0x78||r(0x808000)!=0x78||
+           system.GetSRAMBytes()!=8192+(dataBanks==4?24:0))return false;
+        if(r(0xd00500)!=0x41||r(0xe00500)!=0x41+(1%dataBanks)||r(0xf00500)!=0x41+(2%dataBanks))return false;
+        w(0x804831,3);
+        if(r(0xd00500)!=0x41+3%dataBanks)return false;
+        w(0x006003,0x11);if(system.GetSRAM()[3]!=0)return false;
+        w(0x004830,0x80);w(0x306003,0x75);
+        if(r(0x806003)!=0x75)return false;
+        w(0x804830,0);w(0x006003,0x55);
+        if(system.GetSRAM()[3]!=0x75)return false;
+        w(0x004809,64);w(0x004806,0);
+        if(r(0x80480c)!=0x80||r(0x00480c)!=0)return false;
+        if(r(0x004800)!='T'||r(0x500000)!='e'||r(0x50ffff)!='s')return false;
+        auto state=std::make_unique<SnesStateT>();system.SaveState(state.get());
+        if(r(0x804800)!='t'||r(0x4800)!='1')return false;
+        w(0x4831,0);w(0x4830,0x80);w(0x6003,0x33);
+        if(!system.RestoreState(state.get())||r(0xd00500)!=0x41+3%dataBanks||
+            r(0x4800)!='t'||r(0x500001)!='1'||system.GetSRAM()[3]!=0x75)return false;
+        // The fixed-address and incrementing DMA paths must consume a fresh
+        // decompressed byte per bus read rather than repeat the first byte.
+        const char expected[]="Test123.ABCDABCD";
+        for(unsigned fixed: {0u,1u}) {
+            w(0x4809,sizeof(expected)-1);w(0x480a,0);w(0x4806,0);
+            w(0x2100,0x80);w(0x2115,0x80);w(0x2116,0);w(0x2117,0);
+            w(0x4300,fixed?9:1);w(0x4301,0x18);
+            w(0x4302,0);w(0x4303,fixed?0x48:0);w(0x4304,fixed?0:0x50);
+            w(0x4305,sizeof(expected)-1);w(0x4306,0);w(0x420b,1);
+            Emu::SysInputT input={};
+            system.ExecuteFrame(&input,NULL,NULL,Emu::System::MODE_ACCURATEDETERMINISTIC);
+            if(memcmp(system.GetPPU()->GetVramPtr(0),expected,sizeof(expected)-1) ||
+               r(0x4809)!=0||r(0x480a)!=0) return false;
+        }
+        state->SRam[SNES_SRAMSIZE-4096]^=1;
+        if(system.RestoreState(state.get()))return false;
+        if(dataBanks==4) {
+            w(0x4840,1);w(0x4841,3);w(0x4841,10);w(0x4841,6);w(0x4841,2);w(0x4840,0);
+            w(0x4840,1);w(0x4841,12);w(0x4841,10);
+            if(r(0x4842)!=0x80||r(0x4841)!=6)return false;
+            system.SaveState(state.get());
+            if(r(0x4841)!=2||!system.RestoreState(state.get())||r(0x4841)!=2)return false;
+            w(0x4840,0);system.SoftReset();
+            w(0x4840,1);w(0x4841,12);w(0x4841,10);
+            if(r(0x4841)!=6||r(0x4841)!=2)return false;
+            w(0x4840,0);
+            std::vector<uint8_t> battery(system.GetSRAMData(),system.GetSRAMData()+system.GetSRAMBytes());
+            system.SetSnesRom(NULL);system.SetSnesRom(&rom);system.Reset();
+            memcpy(system.GetSRAMData(),battery.data(),battery.size());
+            w(0x4840,1);w(0x4841,12);w(0x4841,10);
+            if(r(0x4841)!=6||r(0x4841)!=2)return false;
+        }
+        system.SoftReset();if(r(0xd00500)!=0x41||r(0x4830)!=0)return false;
+        system.SetSnesRom(NULL);
+    }
+    return true;
+}
+
+static bool CheckDSP4Bus()
+{
+    // The synthetic cart deliberately selects the real DSP-4 map. No
+    // game or chip firmware is checked into the test suite.
+    std::vector<uint8_t> image = BuildSelfTestRom();
+    SNRomInfoT *header = (SNRomInfoT *)&image[0x7FC0];
+    memset(header->Title, ' ', sizeof(header->Title));
+    memcpy(header->Title, "TOP GEAR 3000", 13);
+    header->RomType = 3;
+    header->SRAMSize = 3; // exercise real battery SRAM alongside the chip blob
+    CMemFileIO file;
+    file.Open(image.data(), (Uint32)image.size());
+    SnesRom rom;
+    if (rom.LoadRom(&file) != Emu::Rom::LOADERROR_NONE ||
+        !(rom.m_Flags & SNROM_FLAG_DSP4)) return false;
+    SnesSystem system;
+    system.SetSnesRom(&rom);
+    system.Reset();
+    SNCpuT *cpu = system.GetCpu();
+    auto write = [&](Uint16 v) {
+        SNCPUWrite8(cpu,0x308000,Uint8(v));
+        SNCPUWrite8(cpu,0xbfbfff,Uint8(v>>8));
+    };
+    auto read = [&]() -> Uint16 {
+        Uint16 low = SNCPURead8(cpu,0xb08000);
+        Uint16 high = SNCPURead8(cpu,0x3f9fff);
+        return low | (high << 8);
+    };
+    if (SNCPURead8(cpu,0x30c000)!=0x80) return false;
+    SNCPUWrite8(cpu,0x308000,0x14);
+    if (SNCPURead8(cpu,0xbfc000)!=0x90) return false;
+    SNCPUWrite8(cpu,0xbfbfff,0);
+    if (SNCPURead8(cpu,0x30c000)!=0x80 ||
+        SNCPURead8(cpu,0xb08000)!=0 ||
+        SNCPURead8(cpu,0x30ffff)!=0x90 ||
+        SNCPURead8(cpu,0x3f9fff)!=4 ||
+        read()!=0xffff) return false;
+    write(0); write(100); write(3);
+    if (read()!=300 || read()!=0) return false;
+    // Save in both halves of a word, with a command and its output pending.
+    // The core must reject old/incomplete or damaged snapshots atomically.
+    auto saved = std::make_unique<SnesStateT>();
+    auto corrupt = std::make_unique<SnesStateT>();
+    auto current = std::make_unique<SnesStateT>();
+    system.GetSRAM()[0] = 0x57;
+    system.GetSRAM()[SNStateDSP4Offset] = 0xA4; // unused, never receives chip bytes
+    write(0); write(0x1234);
+    SNCPUWrite8(cpu, 0x308000, 0x02);
+    system.SaveState(saved.get());
+    if (memcmp(saved->SRam + SNStateDSP4Offset, "DSP4", 4) ||
+        saved->SRam[0] != 0x57) return false;
+    SNCPUWrite8(cpu, 0xbfbfff, 0x01);
+    Uint16 lo = read(), hi = read();
+    system.GetSRAM()[0] = 0x99;
+    if (!system.RestoreState(saved.get()) ||
+        system.GetSRAM()[0] != 0x57 ||
+        system.GetSRAM()[SNStateDSP4Offset] != 0xA4 ||
+        SNCPURead8(cpu,0x30c000)!=0x90) return false;
+    SNCPUWrite8(cpu, 0xbfbfff, 0x01);
+    Uint16 firstByte = SNCPURead8(cpu,0xb08000);
+    system.SaveState(saved.get());
+    Uint16 secondByte = SNCPURead8(cpu,0x3f9fff);
+    if ((firstByte | (secondByte << 8)) != lo || read() != hi) return false;
+    if (!system.RestoreState(saved.get()) ||
+        SNCPURead8(cpu,0x30c000)!=0x90) return false;
+    system.SaveState(current.get());
+    *corrupt = *saved;
+    memset(corrupt->SRam + SNStateDSP4Offset, 0, SNDSP4::StateBytes);
+    corrupt->Ram[0] ^= 0xff;
+    if (system.RestoreState(corrupt.get())) return false;
+    system.SaveState(corrupt.get());
+    if (memcmp(current.get(), corrupt.get(), sizeof(SnesStateT)) ||
+        SNCPURead8(cpu,0x3f9fff)!=secondByte || read()!=hi) return false;
+    puts("DSP-4 complete system save/restore: half input/output, SRAM, legacy reject PASS");
+    // A fixed A-bus address can be a streaming cartridge register, not
+    // a constant. Transfer a full multiply result to CGRAM using the real
+    // MDMA controller and DSP-4 mapping, including both fixed-address modes.
+    for (unsigned mode : {0x08u, 0x0au, 0x0eu, 0x18u, 0x1au, 0x1eu})
+    {
+        write(0); write(0x1234); write(0x0102);
+        SnesPPU *ppu = system.GetPPU();
+        ppu->Write8(0x2100, 0x80);
+        ppu->Write8(0x2121, 0);
+        SnesDMAC dma;
+        dma.SetCPU(cpu);
+        dma.SetPPU(ppu);
+        dma.SetVideoLine(225);
+        dma.Write8(0,0,Uint8(mode));
+        dma.Write8(0,1,0x22);
+        dma.Write8(0,2,0);
+        dma.Write8(0,3,0x80);
+        dma.Write8(0,4,0x30);
+        dma.Write8(0,5,4);
+        dma.Write8(0,6,0);
+        cpu->Cycles = 1000;
+        dma.SetMDMAEnable(1);
+        dma.ProcessMDMA();
+        const Uint32 product = 0x1234u * 0x0102u;
+        if (dma.GetMDMAEnable() || ppu->GetCGData()[0] != (product & 0x7fffu) ||
+            ppu->GetCGData()[1] != ((product >> 16) & 0x7fffu)) {
+            fprintf(stderr, "DSP-4 fixed DMA mode %02X: CGRAM %04X/%04X\n",
+                    mode, ppu->GetCGData()[0], ppu->GetCGData()[1]);
+            return false;
+        }
+    }
+    puts("DSP-4 fixed-address DMA stream into CGRAM: PASS");
+    // SR writes are ignored; changing cartridge clears partial commands.
+    SNCPUWrite8(cpu,0x30ffff,0x99);
+    if (SNCPURead8(cpu,0xbfc000)!=0x80) return false;
+    SNCPUWrite8(cpu,0x308000,0x11);
+    system.SetSnesRom(NULL);
+    system.SetSnesRom(&rom);
+    system.Reset();
+    if (read()!=0xffff || SNCPURead8(cpu,0x30c000)!=0x80) return false;
+    puts("DSP-4 integrated mapper, mirrored bus, direct HLE, unload: PASS");
+    return true;
+}
+
+// A masked IRQ must wake WAI twice on the same scanline when software
+// changes H compare after the first match. Static line-start scheduling
+// loses the second event; raster palette DMA then runs on the wrong line.
+static bool CheckDSP4RasterIRQ()
+{
+    auto image = BuildSelfTestRom();
+    auto *header = reinterpret_cast<SNRomInfoT *>(&image[0x7FC0]);
+    memset(header->Title, ' ', sizeof(header->Title));
+    memcpy(header->Title, "TOP GEAR 3000", 13);
+    header->RomType = 3;
+    const Uint8 code[] = {
+        0x78,                         // SEI: IRQ wakes WAI without vectoring
+        0xa9, 0x32, 0x8d, 0x07, 0x42, // HTIME = 50
+        0x9c, 0x08, 0x42,
+        0xa9, 0x64, 0x8d, 0x09, 0x42, // VTIME = 100
+        0x9c, 0x0a, 0x42,
+        0xa9, 0x30, 0x8d, 0x00, 0x42, // V+H IRQ
+        0xcb,                         // wait for H=50,V=100
+        0xad, 0x11, 0x42,             // acknowledge TIMEUP
+        0xa9, 0xff, 0x8d, 0x07, 0x42, // HTIME = 255, later on same line
+        0xcb,                         // must wake this line, not next frame
+        0xad, 0x11, 0x42,
+        0xad, 0x37, 0x21,             // latch beam counters
+        0xad, 0x3d, 0x21, 0x85, 0x00, // record V counter low byte
+        0xa9, 0x5a, 0x85, 0x01,       // completion marker
+        0xdb                          // STP
+    };
+    memcpy(image.data(), code, sizeof(code));
+    CMemFileIO file;
+    file.Open(image.data(), (Uint32)image.size());
+    SnesRom rom;
+    if (rom.LoadRom(&file) != Emu::Rom::LOADERROR_NONE ||
+        !(rom.m_Flags & SNROM_FLAG_DSP4)) return false;
+    Options options;
+    options.Frames = 1;
+    options.Video = false;
+    // Exercise the complete DSP-4 save/restore path.
+    auto initial = std::make_unique<SnesStateT>();
+    std::string error;
+    if (!PrepareInitialState(rom, options, initial.get(), &error)) return false;
+    RunResult result = RunOnce(rom, options, *initial, InputMovie{}, nullptr, nullptr, &error);
+    if (!error.empty() || result.Records.size() != 1 ||
+        result.FinalState->Ram[0] != 100 || result.FinalState->Ram[1] != 0x5a)
+    {
+        fprintf(stderr, "DSP-4 same-line IRQ: %s V=%u, completion=%02X\n",
+                error.c_str(), result.FinalState->Ram[0], result.FinalState->Ram[1]);
+        return false;
+    }
+    puts("DSP-4 same-line timer rearm and restored ROM Lab: PASS");
+    return true;
 }
 
 static bool CheckExHiRomSramMirrors()
@@ -1114,7 +1516,7 @@ static bool CheckSuperScopeBeamLatch()
     Uint16 v = ppu->Read8(0x213D);
     v |= (Uint16)(ppu->Read8(0x213D) & 1u) << 8;
 
-    return h == 255u && v == 77u;
+    return h == 255u + SNES_SUPERSCOPE_SENSOR_OFFSET_DOTS && v == 77u;
 }
 
 static bool CheckJustifierBeamLatch()
@@ -1151,7 +1553,7 @@ static bool CheckJustifierBeamLatch()
     Uint16 v = ppu->Read8(0x213D);
     v |= (Uint16)(ppu->Read8(0x213D) & 1u) << 8;
 
-    return h == 200u && v == 91u;
+    return h == 200u + SNES_SUPERSCOPE_SENSOR_OFFSET_DOTS && v == 91u;
 }
 
 /* HDMA can keep the same world row while fine X changes between lines.
@@ -1221,9 +1623,9 @@ static bool CheckBGFineXRendering()
    No ROM, timing, or host-performance assumption is involved. */
 static bool CheckBGScrollRendering()
 {
-    for (unsigned mode : {1u, 5u})
+    for (unsigned mode : {0u, 1u, 3u, 5u})
     for (unsigned large : {0u, 1u})
-    for (unsigned maps : {0u, 3u})
+    for (unsigned maps : {0u, 1u, 2u, 3u})
     {
         std::vector<uint8_t> expected;
         for (unsigned cold = 0; cold < 2; ++cold)
@@ -1292,7 +1694,106 @@ static bool CheckBGScrollRendering()
             }
         }
     }
-    printf("BG scroll renderer: PASS (Mode 1/5, tile sizes, map wraps, fine X, priorities, color math, VRAM writes)\n");
+    printf("BG scroll renderer: PASS (Mode 0/1/3/5, tile sizes, all map layouts, fine X, priorities, color math, VRAM writes)\n");
+    return true;
+}
+
+/* The new pre-map cache probe must match the established warm path and
+   a cold decoder, not merely one another. Reuse a world row on HDMA-like
+   scroll changes; include transitions that require descriptor refetch. */
+static bool CheckEarlyNormalRendering()
+{
+    unsigned totalHits = 0;
+    unsigned modeHits[8] = {};
+    unsigned mapReloads[2] = {};
+    size_t checked = 0;
+    for (unsigned large : {0u, 1u})
+    for (unsigned maps : {0u, 3u})
+    {
+        std::vector<uint8_t> expected;
+        for (unsigned pass=0;pass<3;++pass)
+        {
+            g_RomLabEarlyBGCache = pass == 1;
+            g_RomLabEarlyBGHits = 0;
+            g_RomLabBGMapReloads = 0;
+            SnesPPU ppu;
+            SnesPPURender render{};
+            render.SetPPU(&ppu);
+            ppu.SetPPURender(&render);
+            ppu.Reset();
+            uint32_t seed=0x31415926;
+            for(unsigned i=0;i<SNESPPU_VRAM_NUMWORDS;++i) {
+                seed=seed*1664525u+1013904223u;
+                *ppu.GetVramPtr(i)=(Uint16)(seed>>16);
+            }
+            for(unsigned i=0;i<256;++i) ppu.GetCGData()[i]=(Uint16)(i*317u&0x7fff);
+            render.UpdateVRAMRange(0,SNESPPU_VRAM_NUMWORDS);
+            auto *r=const_cast<SnesPPURegsT *>(ppu.GetRegs());
+            r->inidisp=15;
+            r->bg1sc=0xc0|maps; r->bg2sc=0xd0|maps; r->bg3sc=0xe0|maps; r->bg4sc=0xf0|maps;
+            r->bg12nba=0x40; r->bg34nba=0x06;
+            r->tm=7; r->ts=3; r->cgwsel=2; r->cgadsub=0x63;
+            CRenderSurface surface;
+            surface.Alloc(256,64,PixelFormatGetByEnum(PIXELFORMAT_RGBA8));
+            size_t pos=0;
+            for(unsigned frame=0;frame<96;++frame)
+            {
+                const Uint8 mode=frame%16==12?5:frame%16==13?1:((frame/16)%3==0?0:(frame/16)%3==1?3:1);
+                const unsigned hitsBefore=g_RomLabEarlyBGHits;
+                ppu.Write8(0x2105, mode | (large?0xf0:0));
+                ppu.Write8(0x2106,frame%16==14?0x37:0);
+                r->tm=(frame%11==0)?3:15;
+                r->ts=(frame%9==0)?0:11;
+                r->cgadsub=(frame%8==0)?0:0x63;
+                // Some frames change unrelated VRAM, others change a map
+                // row or CHR bytes. Keep the remaining repeated rows warm.
+                if(frame%9==3 || frame%9==4 || frame%9==5) {
+                    unsigned addr=frame%9==3?0x7ff0:frame%9==4?0x6000+(frame&31):frame&63;
+                    *ppu.GetVramPtr(addr)^=(Uint16)(0x3271u+frame);
+                    render.UpdateVRAM(addr);
+                }
+                render.BeginRender(&surface);
+                for(unsigned line=1;line<=64;++line)
+                {
+                    // Two alternating coarse scroll windows, fine X changes,
+                    // map quadrant wraps, plus a fixed world-Y band.
+                    const unsigned x=(line&8)?1016:248;
+                    r->bg1hofs.w=(Uint16)((x+(line&7)+((frame/24)&1)*8)&1023);
+                    r->bg2hofs.w=(Uint16)((x+16+(frame&7))&1023);
+                    r->bg3hofs.w=(Uint16)((line*3)&31);
+                    r->bg1vofs.w=(Uint16)((line<16?511-line:504)&1023);
+                    r->bg2vofs.w=7; r->bg3vofs.w=3; r->bg4vofs.w=9;
+                    r->bg4hofs.w=(Uint16)((line*5+frame)&31);
+                    if(line==19 && frame%13==0) {
+                        unsigned addr=0x6800+(frame&31);
+                        *ppu.GetVramPtr(addr)^=0x5432;
+                        render.UpdateVRAM(addr);
+                    }
+                    if(pass==2) render.UpdateVRAMRange(0,SNESPPU_VRAM_NUMWORDS);
+                    render.RenderLine(line);
+                    const uint8_t *pixels=surface.GetLinePtr(line-1);
+                    if(pass==0) expected.insert(expected.end(),pixels,pixels+1024);
+                    else if(memcmp(expected.data()+pos,pixels,1024)) {
+                        fprintf(stderr,"Early normal BG mismatch pass=%u large=%u maps=%u frame=%u line=%u\n",pass,large,maps,frame,line);
+                        render.EndRender();
+                        g_RomLabEarlyBGCache=TRUE;
+                        return false;
+                    }
+                    pos+=1024;
+                    if(pass) ++checked;
+                }
+                render.EndRender();
+                if(pass==1) modeHits[mode]+=g_RomLabEarlyBGHits-hitsBefore;
+            }
+            if(pass<2) mapReloads[pass]+=g_RomLabBGMapReloads;
+            if(pass==1) totalHits+=g_RomLabEarlyBGHits;
+        }
+    }
+    g_RomLabEarlyBGCache=TRUE;
+#if SNPPU_BG_CACHE
+    if(!modeHits[0] || !modeHits[1] || !modeHits[3] || !totalHits || mapReloads[1]>=mapReloads[0]) { fprintf(stderr,"Early normal BG did not reduce map reloads\n"); return false; }
+#endif
+    printf("Early normal BG map bypass: PASS (%zu exact warm/cold lines, %u early hits; map reloads %u -> %u; Mode 0/1/3 hits %u/%u/%u)\n",checked,totalHits,mapReloads[0],mapReloads[1],modeHits[0],modeHits[1],modeHits[3]);
     return true;
 }
 
@@ -1580,6 +2081,382 @@ static bool CheckEmptyMathRendering()
     return true;
 }
 
+struct WordTrapProbe {
+    struct Event { Uint32 address, clock, machine, bus, value; };
+    Event events[2];
+    Uint32 count;
+    Bool remap, abort;
+    Uint8 ram[SNCPU_BANK_SIZE];
+};
+
+static void WordTrapRecord(SNCpuT *cpu, Uint32 addr, Uint32 value)
+{
+    WordTrapProbe *probe = (WordTrapProbe *)cpu->pUserData;
+    if (probe->count < 2)
+        probe->events[probe->count] = {addr, (Uint32)SNCPUGetCounter(cpu, SNCPU_COUNTER_LINE),
+                                      cpu->uCpuCycleCount, cpu->uOpenBus, value};
+    if (probe->count++ == 0)
+    {
+        if (probe->remap)
+        {
+            Uint32 base = addr & ~SNCPU_BANK_MASK;
+            SNCPUSetBank(cpu, base, SNCPU_BANK_SIZE, probe->ram, TRUE);
+            SNCPUSetMemSpeed(cpu, base, SNCPU_BANK_SIZE, SNCPU_CYCLE_SLOW);
+        }
+        if (probe->abort) SNCPUAbort(cpu);
+    }
+}
+
+static Uint8 SNCPU_TRAPFUNC WordTrapRead(SNCpuT *cpu, Uint32 addr)
+{
+    Uint8 value = (addr & 1) ? 0xA5 : 0x34;
+    WordTrapRecord(cpu, addr, value);
+    return value;
+}
+
+static void SNCPU_TRAPFUNC WordTrapWrite(SNCpuT *cpu, Uint32 addr, Uint8 value)
+{
+    WordTrapRecord(cpu, addr, value);
+}
+
+static bool CheckPlainWordDifferential()
+{
+    // Execute real 16-bit LDA/STA instructions with and without the shared
+    // trap helper. Cover a map/speed change and an abort after the low byte.
+    for (unsigned fixture = 0; fixture < 16; ++fixture)
+    {
+        const Bool write = fixture & 1, remap = !!(fixture & 2),
+                   abort = !!(fixture & 4), edge = !!(fixture & 8);
+        const Uint16 addr = edge ? 0x3FFF : 0x3000;
+        WordTrapProbe probe[2] = {};
+        SNCpuRegsT regs[2] = {};
+        Uint32 machine[2], clock[2];
+        Uint8 bus[2];
+        Int32 cycles[2];
+        for (unsigned fast = 0; fast < 2; ++fast)
+        {
+            std::unique_ptr<SNCpuT> cpu(new SNCpuT);
+            SNCPUNew(cpu.get());
+            Uint8 program[SNCPU_BANK_SIZE] = {};
+            program[0] = write ? 0x8D : 0xAD;
+            program[1] = (Uint8)addr; program[2] = (Uint8)(addr >> 8);
+            program[3] = 0xDB;
+            SNCPUSetBank(cpu.get(), 0x808000, SNCPU_BANK_SIZE, program, FALSE);
+            SNCPUSetTrap(cpu.get(), 0x2000, 2 * SNCPU_BANK_SIZE, WordTrapRead, WordTrapWrite);
+            SNCPUSetMemSpeed(cpu.get(), 0x2000, 2 * SNCPU_BANK_SIZE, SNCPU_CYCLE_FAST);
+            cpu->pUserData = &probe[fast];
+            probe[fast].remap = remap; probe[fast].abort = abort;
+            memset(probe[fast].ram, 0xA5, sizeof(probe[fast].ram));
+            cpu->Regs.rPC = 0x808000; cpu->Regs.rE = 0; cpu->Regs.rP = SNCPU_FLAG_I;
+            cpu->Regs.rA.w = 0xA534;
+            cpu->Regs.rS.w = 0x1FFF;
+            SNCPUAddCycles(cpu.get(), 1000);
+            g_RomLabPlainWords = (Bool)fast;
+            g_RomLabPlainWordReads = g_RomLabPlainWordWrites = 0;
+            if (abort) SNCPUExecute(cpu.get()); else SNCPUExecuteOne(cpu.get());
+            const Uint64 used = g_RomLabPlainWordReads + g_RomLabPlainWordWrites;
+            if (used != (fast && !edge ? 1u : 0u) ||
+                probe[fast].count != (remap && !edge ? 1u : 2u) ||
+                cpu->Regs.rPC != 0x808003 || cpu->uCpuCycleCount != 5 ||
+                SNCPUGetCounter(cpu.get(), SNCPU_COUNTER_LINE) !=
+                    (3 * SNCPU_CYCLE_SLOW + SNCPU_CYCLE_FAST +
+                    (remap && !edge ? SNCPU_CYCLE_SLOW : SNCPU_CYCLE_FAST)))
+            {
+                fprintf(stderr, "word trap fixture %u/%u count=%u used=%llu clock=%d pc=%x\n",
+                        fixture, fast, probe[fast].count, (unsigned long long)used,
+                        SNCPUGetCounter(cpu.get(), SNCPU_COUNTER_LINE), cpu->Regs.rPC);
+                return false;
+            }
+            regs[fast] = cpu->Regs; machine[fast] = cpu->uCpuCycleCount;
+            clock[fast] = SNCPUGetCounter(cpu.get(), SNCPU_COUNTER_LINE);
+            cycles[fast] = cpu->Cycles; bus[fast] = cpu->uOpenBus;
+        }
+        if (memcmp(&probe[0], &probe[1], sizeof(probe[0])) ||
+            memcmp(&regs[0], &regs[1], sizeof(regs[0])) ||
+            machine[0] != machine[1] || clock[0] != clock[1] ||
+            cycles[0] != cycles[1] || bus[0] != bus[1])
+        {
+            fprintf(stderr, "word trap differential mismatch (%u)\n", fixture);
+            return false;
+        }
+    }
+    g_RomLabPlainWords = TRUE;
+    puts("16-bit ordinary CPU trap differential: PASS (16 fixtures)");
+    return true;
+}
+
+static bool CheckWRAMPollDifferential()
+{
+    // Taken/non-taken, E/M modes, branch entry, program and data page
+    // boundaries, MMIO exclusion and an NMI that changes the polled flag.
+    for (unsigned fixture = 0; fixture < 11; ++fixture)
+    {
+        std::unique_ptr<SnesStateT> states[2];
+        Uint32 machine[2]; Uint8 openBus[2];
+        const Bool wide = fixture == 2 || fixture == 5;
+        const Bool beq = fixture == 1 || fixture == 2 || fixture == 5 || fixture == 7;
+        const Uint16 addr = fixture == 5 ? 0x1FFF : fixture == 7 ? 0x4212 : 0x00B8;
+        const Uint32 program = fixture == 4 ? 0x1FFD : fixture == 9 ? 0x00FD : 0;
+        const Bool shouldSkip = fixture == 0 || fixture == 1 || fixture == 2 ||
+                                fixture == 3 || fixture == 8 || fixture == 9 || fixture == 10;
+        for (int fast = 0; fast < 2; ++fast)
+        {
+            auto image = BuildSelfTestRom();
+            const Uint8 code[] = {0x2C, (Uint8)addr, (Uint8)(addr >> 8),
+                                  (Uint8)(beq ? 0xF0 : 0xD0), 0xFB, 0x80, 0xFE};
+            memcpy(image.data()+program, code, sizeof(code));
+            const Uint8 nmi[] = {0x9C, 0xB8, 0x00, 0x40}; // STZ flag; RTI
+            memcpy(image.data()+0x200, nmi, sizeof(nmi));
+            image[0x7FEA] = 0; image[0x7FEB] = 0x82;
+            image[0x7FFA] = 0; image[0x7FFB] = 0x82;
+            if (fixture == 10) ((SNRomInfoT *)&image[0x7FC0])->RomMakeup = 0x30;
+            CMemFileIO file; file.Open(image.data(), (Uint32)image.size());
+            SnesRom rom;
+            if (rom.LoadRom(&file) != Emu::Rom::LOADERROR_NONE) return false;
+            SnesSystem system; system.SetSnesRom(&rom); system.Reset();
+            SNCpuT *cpu = system.GetCpu();
+            cpu->Regs.rPC = 0x808000 + program + (fixture == 3 ? 3 : 0);
+            cpu->Regs.rE = fixture == 0 || fixture == 9;
+            cpu->Regs.rP = SNCPU_FLAG_X | SNCPU_FLAG_I | (wide ? 0 : SNCPU_FLAG_M);
+            cpu->Regs.rA.w = wide ? 0x8000 : 1;
+            cpu->Regs.rDB = fixture == 2 ? 0x7E0000 : 0;
+            cpu->Regs.rDP = 0; cpu->Regs.rS.w = 0x01FF; cpu->uSignal = 0;
+            if (fixture != 7)
+                SNCPUWrite8(cpu, 0x7E0000 + addr, beq || fixture == 6 ? 0 : 1);
+            if (fixture == 8)
+                SNCPUWrite8(cpu, 0x004200, 0x80);
+            if (fixture == 10)
+                SNCPUWrite8(cpu, 0x00420D, 1);
+            Emu::SysInputT input = {};
+            for (size_t i = 1; i < EMUSYS_DEVICE_NUM; ++i)
+                input.uPad[i] = EMUSYS_DEVICE_DISCONNECTED;
+            g_RomLabWRAMPollFastPath = (Bool)fast; g_RomLabWRAMPollSkipped = 0;
+            for (int f = 0; f < 3; ++f)
+                system.ExecuteFrame(&input, NULL, NULL, Emu::System::MODE_ACCURATEDETERMINISTIC);
+            if (fixture == 8 && SNCPUPeek8(cpu, 0x7E00B8) != 0) return false;
+            if (fast && (g_RomLabWRAMPollSkipped != 0) != (shouldSkip != 0))
+            {
+                fprintf(stderr, "WRAM poll unexpected skip count (%u): %llu\n", fixture,
+                        (unsigned long long)g_RomLabWRAMPollSkipped);
+                return false;
+            }
+            if (fast) printf("WRAM polling fixture %u: %llu iterations skipped\n", fixture,
+                            (unsigned long long)g_RomLabWRAMPollSkipped);
+            states[fast].reset(new SnesStateT); system.SaveState(states[fast].get());
+            machine[fast] = cpu->uCpuCycleCount; openBus[fast] = cpu->uOpenBus;
+        }
+        if (memcmp(states[0].get(), states[1].get(), sizeof(SnesStateT)) ||
+            machine[0] != machine[1] || openBus[0] != openBus[1])
+        {
+            fprintf(stderr, "WRAM poll differential mismatch (%u): machine %u/%u, bus %02x/%02x\n",
+                    fixture, machine[0], machine[1], openBus[0], openBus[1]);
+            return false;
+        }
+    }
+    g_RomLabWRAMPollFastPath = TRUE;
+    puts("WRAM polling differential: PASS"); return true;
+}
+
+static bool CheckLoadPollDifferential()
+{
+    // Live instruction decoding, 8/16-bit LDA, all four predicates,
+    // phase entry, FastROM, mapping boundaries, NMI and VBlank transitions.
+    struct Fixture {
+        const char *name;
+        Uint8 load, branch;
+        Uint16 addr, value;
+        bool wide, emulation, compare, branchEntry, pageCross, codeCross, nmi, fastRom, skip;
+        Uint8 joyEnable;
+    };
+    const Fixture fixtures[] = {
+        {"abs BEQ",       0xad,0xf0,0x00b8,0x0000,0,0,0,0,0,0,0,0,1,0},
+        {"abs BNE",       0xad,0xd0,0x00b8,0x0021,0,0,0,0,0,0,0,0,1,0},
+        {"DP BEQ",        0xa5,0xf0,0x00b8,0x0000,0,1,0,0,0,0,0,0,1,0},
+        {"word BNE",      0xad,0xd0,0x00b8,0x8000,1,0,0,0,0,0,0,0,1,0},
+        {"word DP BPL",   0xa5,0x10,0x00b8,0x0001,1,0,0,0,0,0,0,0,1,0},
+        {"word BMI",      0xad,0x30,0x00b8,0x8000,1,0,0,0,0,0,0,0,1,0},
+        {"byte BPL",      0xad,0x10,0x00b8,0x007f,0,0,0,0,0,0,0,0,1,0},
+        {"byte BMI",      0xad,0x30,0x00b8,0x0080,0,0,0,0,0,0,0,0,1,0},
+        {"branch phase",  0xad,0xd0,0x00b8,0x0021,0,0,0,1,0,0,0,0,1,0},
+        {"E page cross",  0xad,0xd0,0x00b8,0x0021,0,1,0,0,1,0,0,0,1,0},
+        {"word boundary", 0xad,0xd0,0x1fff,0x0001,1,0,0,0,0,0,0,0,0,0},
+        {"code boundary", 0xad,0xd0,0x00b8,0x0021,0,0,0,0,0,1,0,0,0,0},
+        {"VBlank BPL",    0xad,0x10,0x4212,0x0000,0,0,0,0,0,0,0,0,1,0},
+        {"VBlank BMI",    0xad,0x30,0x4212,0x0000,0,0,0,0,0,0,0,0,0,0},
+        {"auto joy BPL",  0xad,0x10,0x4212,0x0000,0,0,0,0,0,0,0,0,1,1},
+        {"VBlank BEQ",    0xad,0xf0,0x4212,0x0000,0,0,0,0,0,0,0,0,0,0},
+        {"VBlank word",   0xad,0x10,0x4212,0x0000,1,0,0,0,0,0,0,0,0,0},
+        {"flag NMI",      0xad,0xd0,0x00b8,0x0001,0,0,0,0,0,0,1,0,1,0},
+        {"FastROM",       0xad,0xf0,0x00b8,0x0000,0,0,0,0,0,0,0,1,1,0},
+        {"CMP wait",      0xad,0xf0,0x00b8,0x0021,0,0,1,0,0,0,0,0,1,0},
+        {"not taken",     0xad,0xd0,0x00b8,0x0000,0,0,0,0,0,0,0,0,0,0},
+    };
+    for (const auto &f : fixtures)
+    {
+        constexpr unsigned frames = 3;
+        std::unique_ptr<SnesStateT> states[2][frames];
+        Uint32 machine[2][frames]; Uint8 bus[2][frames];
+        const Uint32 prog = f.codeCross ? 0x1ffdu : f.pageCross ? 0x00fdu : 0;
+        for (unsigned fast = 0; fast < 2; ++fast)
+        {
+            auto image = BuildSelfTestRom();
+            std::vector<Uint8> code = {f.load, (Uint8)f.addr};
+            if (f.load == 0xad) code.push_back((Uint8)(f.addr >> 8));
+            if (f.compare) { code.push_back(0xc9); code.push_back((Uint8)f.value); }
+            const unsigned branch = code.size();
+            code.push_back(f.branch); code.push_back((Uint8)-(Int32)(branch + 2));
+            code.push_back(0x80); code.push_back(0xfe);
+            memcpy(image.data() + prog, code.data(), code.size());
+            const Uint8 nmi[] = {0x9c,0xb8,0x00,0x40};
+            memcpy(image.data()+0x200,nmi,sizeof(nmi));
+            image[0x7fea]=0; image[0x7feb]=0x82;
+            image[0x7ffa]=0; image[0x7ffb]=0x82;
+            if (f.fastRom) ((SNRomInfoT *)&image[0x7fc0])->RomMakeup = 0x30;
+            CMemFileIO file; file.Open(image.data(), (Uint32)image.size());
+            SnesRom rom;
+            if (rom.LoadRom(&file) != Emu::Rom::LOADERROR_NONE) return false;
+            SnesSystem system; system.SetSnesRom(&rom); system.Reset();
+            SNCpuT *cpu = system.GetCpu();
+            cpu->Regs.rPC = 0x808000 + prog + (f.branchEntry ? branch : 0);
+            cpu->Regs.rE = f.emulation;
+            cpu->Regs.rP = SNCPU_FLAG_X | SNCPU_FLAG_I | (f.wide ? 0 : SNCPU_FLAG_M);
+            cpu->Regs.rA.w = 0x5600; cpu->Regs.rDB = 0; cpu->Regs.rDP = 0; cpu->Regs.rS.w = 0x01ff;
+            cpu->uSignal = 0;
+            if (f.addr < 0x2000) {
+                SNCPUWrite8(cpu,0x7e0000 + f.addr,(Uint8)f.value);
+                if (f.wide) SNCPUWrite8(cpu,0x7e0001 + f.addr,(Uint8)(f.value >> 8));
+            }
+            if (f.nmi || f.joyEnable) SNCPUWrite8(cpu,0x004200,(f.nmi ? 0x80 : 0) | f.joyEnable);
+            if (f.fastRom) SNCPUWrite8(cpu,0x00420d,1);
+            Emu::SysInputT input = {};
+            for (size_t i=1; i<EMUSYS_DEVICE_NUM; ++i) input.uPad[i]=EMUSYS_DEVICE_DISCONNECTED;
+            g_RomLabWRAMPollFastPath = (Bool)fast; g_RomLabWRAMPollSkipped = 0;
+            for (unsigned frame=0; frame<frames; ++frame) {
+                system.ExecuteFrame(&input,NULL,NULL,Emu::System::MODE_ACCURATEDETERMINISTIC);
+                states[fast][frame].reset(new SnesStateT); system.SaveState(states[fast][frame].get());
+                machine[fast][frame]=cpu->uCpuCycleCount; bus[fast][frame]=cpu->uOpenBus;
+            }
+            if (fast) {
+                if ((g_RomLabWRAMPollSkipped != 0) != f.skip) {
+                    fprintf(stderr,"load poll %s unexpected count %llu\n",f.name,(unsigned long long)g_RomLabWRAMPollSkipped);
+                    return false;
+                }
+                printf("load poll %s: %llu folded iterations\n",f.name,(unsigned long long)g_RomLabWRAMPollSkipped);
+            }
+        }
+        for (unsigned frame=0;frame<frames;++frame) {
+            if (memcmp(states[0][frame].get(),states[1][frame].get(),sizeof(SnesStateT)) ||
+                machine[0][frame]!=machine[1][frame] || bus[0][frame]!=bus[1][frame]) {
+                fprintf(stderr,"load poll mismatch %s f=%u machine=%u/%u bus=%02x/%02x\n",f.name,frame,
+                        machine[0][frame],machine[1][frame],bus[0][frame],bus[1][frame]);
+                return false;
+            }
+        }
+    }
+    g_RomLabWRAMPollFastPath=TRUE;
+    puts("Ordinary CPU load/VBlank poll differential: PASS (21 fixtures, 63 frame states)");
+    return true;
+}
+
+static bool CheckCpuSpanDifferential()
+{
+    // Long moves include overlapping ranges (where memmove would be wrong),
+    // page/16-bit wraps, both directions, completion and in-progress state.
+    struct Move {
+        Uint8 opcode, srcBank, dstBank;
+        Uint16 x, y, count;
+        bool index8, active, ramCode;
+    };
+    const Move moves[] = {
+        {0x54,0x80,0x7e,0x9000,0x0200,0x0fff,0,1,0},
+        {0x54,0x7e,0x7e,0x0200,0x0201,0x0fff,0,1,0},
+        {0x44,0x7e,0x7e,0x1800,0x17ff,0x0fff,0,1,0},
+        {0x54,0x7e,0x7e,0x1ff0,0x3ff8,0x3fff,0,1,0},
+        {0x44,0x7e,0x7f,0x0008,0x0004,0x1fff,0,1,0},
+        {0x54,0x7e,0x7e,0xfff0,0xfff0,0x2fff,0,1,0},
+        {0x54,0x7e,0x7f,0x0700,0x0900,0xffff,0,1,0},
+        {0x54,0x7e,0x7f,0x0020,0x0021,0x0fff,1,0,0},
+        {0x54,0x7e,0x7f,0x0400,0x0800,0x0fff,0,0,1},
+    };
+    constexpr unsigned frames = 3;
+    for (unsigned fixture = 0; fixture < sizeof(moves)/sizeof(moves[0]) + 5; ++fixture)
+    {
+        std::unique_ptr<SnesStateT> states[2][frames];
+        Uint8 bus[2][frames]; Uint32 machine[2][frames];
+        const bool move = fixture < sizeof(moves)/sizeof(moves[0]);
+        const unsigned apu = fixture - (unsigned)(sizeof(moves)/sizeof(moves[0]));
+        for (unsigned fast = 0; fast < 2; ++fast)
+        {
+            auto image = BuildSelfTestRom();
+            Uint8 code[] = {0xcd,0x40,0x21,0xd0,0xfb,0x80,0xfe};
+            if (move) {
+                code[0]=moves[fixture].opcode; code[1]=moves[fixture].dstBank;
+                code[2]=moves[fixture].srcBank; code[3]=0x80; code[4]=0xfe;
+            } else {
+                if (apu == 1) code[1]=0x7c; // mirrored port zero
+                if (apu == 2) code[3]=0xf0; // initially equal, later exits
+                if (apu == 3) code[1]=0x41;
+            }
+            const Uint32 program = !move && apu == 3 ? 0xfdu : 0u;
+            memcpy(image.data()+program, code, sizeof(code));
+            for (unsigned i=0x1000; i<0x7000; ++i) image[i]=(Uint8)(i*37u+(i>>8));
+            CMemFileIO file; file.Open(image.data(), (Uint32)image.size());
+            SnesRom rom;
+            if (rom.LoadRom(&file) != Emu::Rom::LOADERROR_NONE) return false;
+            SnesSystem system; system.SetSnesRom(&rom); system.Reset();
+            SNCpuT *cpu = system.GetCpu();
+            for (unsigned i=0; i<0x20000; ++i)
+                SNCPUWrite8(cpu,0x7e0000u+i,(Uint8)(i*13u+(i>>8)));
+            cpu->Regs.rPC=0x808000u+program;
+            cpu->Regs.rE=!move && apu==3; cpu->Regs.rP=SNCPU_FLAG_I | SNCPU_FLAG_M;
+            cpu->Regs.rDB=0; cpu->Regs.rDP=0; cpu->Regs.rS.w=0x01ff; cpu->uSignal=0;
+            if (move) {
+                const Move &m=moves[fixture];
+                cpu->Regs.rA.w=m.count; cpu->Regs.rX.w=m.x; cpu->Regs.rY.w=m.y;
+                if (m.index8) cpu->Regs.rP|=SNCPU_FLAG_X;
+                if (m.ramCode) {
+                    cpu->Regs.rPC=0x7e0100;
+                    for (unsigned j=0;j<sizeof(code);++j) SNCPUWrite8(cpu,0x7e0100+j,code[j]);
+                }
+            } else {
+                cpu->Regs.rA.w=apu==2 ? 0 : 0x5a7b;
+                if (apu==4) { // wide CMP stays on ordinary backend
+                    cpu->Regs.rP &= ~SNCPU_FLAG_M;
+                }
+            }
+            Emu::SysInputT input={};
+            for (size_t i=1;i<EMUSYS_DEVICE_NUM;++i) input.uPad[i]=EMUSYS_DEVICE_DISCONNECTED;
+            g_RomLabWRAMPollFastPath=(Bool)fast;
+            g_RomLabBlockMoveBytes=g_RomLabAPUPollReads=0;
+            for (unsigned frame=0;frame<frames;++frame) {
+                system.ExecuteFrame(&input,NULL,NULL,Emu::System::MODE_ACCURATEDETERMINISTIC);
+                states[fast][frame].reset(new SnesStateT); system.SaveState(states[fast][frame].get());
+                machine[fast][frame]=cpu->uCpuCycleCount; bus[fast][frame]=cpu->uOpenBus;
+            }
+            if (fast) {
+                if (move && ((g_RomLabBlockMoveBytes!=0)!=moves[fixture].active))
+                    return fprintf(stderr,"block move span admission %u: %llu\n",fixture,
+                        (unsigned long long)g_RomLabBlockMoveBytes), false;
+                if (!move && apu!=2 && ((g_RomLabAPUPollReads!=0)!=(apu!=4)))
+                    return fprintf(stderr,"APU poll span admission %u: %llu\n",apu,
+                        (unsigned long long)g_RomLabAPUPollReads), false;
+                printf("CPU span fixture %u: move=%llu reads=%llu\n",fixture,
+                    (unsigned long long)g_RomLabBlockMoveBytes,(unsigned long long)g_RomLabAPUPollReads);
+            }
+        }
+        for (unsigned frame=0;frame<frames;++frame)
+            if (memcmp(states[0][frame].get(),states[1][frame].get(),sizeof(SnesStateT)) ||
+                machine[0][frame]!=machine[1][frame] || bus[0][frame]!=bus[1][frame]) {
+                fprintf(stderr,"CPU span mismatch fixture %u frame %u machine=%u/%u bus=%02x/%02x\n",
+                    fixture,frame,machine[0][frame],machine[1][frame],bus[0][frame],bus[1][frame]);
+                return false;
+            }
+    }
+    g_RomLabWRAMPollFastPath=TRUE;
+    puts("CPU block move/APU poll differential: PASS (14 fixtures, 42 frame states)");
+    return true;
+}
+
 static bool CheckSCPUPollDifferential()
 {
     // Compare against the real portable interpreter, not a synthetic cycle formula.
@@ -1681,16 +2558,121 @@ static bool CheckActiveSCPUPollDifferential()
     puts("Active I-RAM polling differential: PASS"); return true;
 }
 
+static bool CheckSufamiAndPeripherals()
+{
+    using namespace SNSufami;
+    std::vector<uint8_t> image(3*MiB,0xff);
+    memcpy(image.data(),"BANDAI SFC-ADX",14);
+    memcpy(image.data()+16,"SFC-ADX BACKUP",14);
+    image[0x7ffc]=0; image[0x7ffd]=0x80;
+    for(unsigned slot=1;slot<=2;++slot){
+        uint8_t *r=image.data()+slot*MiB;
+        memcpy(r,"BANDAI SFC-ADX",14);
+        memcpy(r+16,"SYNTHETIC CART",14);
+        r[0x36]=slot*2;r[0x37]=slot;
+        r[0x100]=slot*17;
+        r[0x8100]=slot*33;
+    }
+    CMemFileIO file;file.Open(image.data(),image.size());
+    SnesRom rom;
+    if(rom.LoadRom(&file)!=Emu::Rom::LOADERROR_NONE||rom.m_eMapping!=SNROM_MAPPING_SUFAMI||
+       rom.GetSufamiROM(0)!=0x40000||rom.GetSufamiROM(1)!=0x80000||
+       rom.GetSufamiRAM(0)!=2048||rom.GetSufamiRAM(1)!=4096)return false;
+    SnesSystem sys;sys.SetSnesRom(&rom);sys.Reset();auto *cpu=sys.GetCpu();
+    if(sys.GetSRAMBytes()!=6144||SNCPURead8(cpu,0x208100)!=17||
+       SNCPURead8(cpu,0xa18100)!=33||SNCPURead8(cpu,0x288100)!=17||
+       SNCPURead8(cpu,0xc08100)!=34||SNCPURead8(cpu,0x418100)!=66)return false;
+    SNCPUWrite8(cpu,0x608123,0x9a);SNCPUWrite8(cpu,0x708123,0x6b);
+    SNCPUWrite8(cpu,0x7e0123,0x42);
+    auto saved=std::make_unique<SnesStateT>();sys.SaveState(saved.get());
+    SNCPUWrite8(cpu,0xe18923,0);SNCPUWrite8(cpu,0xf19123,0);
+    if(!sys.RestoreState(saved.get())||SNCPURead8(cpu,0xe18923)!=0x9a||
+       SNCPURead8(cpu,0xf19123)!=0x6b||SNCPURead8(cpu,0x7e0123)!=0x42||
+       sys.GetSRAMData()[0x123]!=0x9a||sys.GetSRAMData()[2048+0x123]!=0x6b)return false;
+    using namespace SNPeripheral;
+    return Detect("SUPER SCOPE 6")==Scope&&Detect("YOSHI'S SAFARI")==Scope&&
+           Detect("MARIO PAINT")==Mouse&&Detect("LETHAL ENFORCERS")==Justifier&&
+           Detect("NTT JRA PAT")==NTT&&Detect("QUIZ OH SUPER")==TwinTap&&
+           Detect("SUPER MARIO KART")==Pad&&Detect(nullptr)==Pad;
+}
+
+static bool CheckMSU1()
+{
+    char dir[]="/tmp/revive-msu-XXXXXX";
+    if(!mkdtemp(dir))return false;
+    struct Cleanup{std::string path;~Cleanup(){std::filesystem::remove_all(path);}} cleanup{dir};
+    std::string stem=std::string(dir)+"/fixture";
+    auto write=[&](const std::string &p,const std::vector<uint8_t> &bytes){
+        FILE *f=fopen(p.c_str(),"wb");if(!f)return false;
+        bool ok=fwrite(bytes.data(),1,bytes.size(),f)==bytes.size();return fclose(f)==0&&ok;
+    };
+    std::vector<uint8_t> data(8193);
+    for(unsigned i=0;i<data.size();++i)data[i]=uint8_t(i*3+7);
+    std::vector<uint8_t> pcm={'M','S','U','1',1,0,0,0};
+    for(int i=0;i<32;++i){
+        const int samples[2]={10000+i*100,-10000-i*100};
+        for(int v:samples){pcm.push_back(uint8_t(v));pcm.push_back(uint8_t(v>>8));}
+    }
+    if(!write(stem+".msu",data)||!write(stem+"-1.pcm",pcm))return false;
+    SNMSU1 chip;if(!chip.Attach(stem.c_str()))return false;
+    auto select=[&](unsigned t){chip.Write(4,t);chip.Write(5,t>>8);};
+    for(unsigned i=0;i<6;++i)if(chip.Read(i+2)!="S-MSU1"[i])return false;
+    chip.Write(0,255);chip.Write(1,15);chip.Write(2,0);chip.Write(3,0);
+    if(chip.Read(1)!=data[4095]||chip.Read(1)!=data[4096])return false;
+    select(2);if(!(chip.Read(0)&8))return false;select(1);
+    if(chip.Read(0)&8)return false;
+    chip.Write(6,255);chip.Write(7,3);
+    int16_t l[16]={},r[16]={};l[0]=30000;r[0]=-30000;
+    chip.Mix(l,r,1,32000);if(l[0]!=32767||r[0]!=-32768)return false;
+    auto saved=chip.GetState();
+    chip.Mix(l,r,16,32000);
+    int16_t a[16]={},b[16]={};a[0]=32767;b[0]=-32768;
+    if(!chip.Restore(saved))return false;
+    chip.Mix(a,b,16,32000);
+    if(memcmp(l,a,sizeof l)||memcmp(r,b,sizeof r))return false;
+    chip.Mix(nullptr,nullptr,100,32000);
+    if(!(chip.Read(0)&0x10))return false;
+    chip.Write(7,4);if(chip.Read(0)&0x10)return false;
+    select(1);if(chip.GetState().frame!=chip.GetState().resumeFrame)return false;
+    chip.Write(7,1);chip.Mix(nullptr,nullptr,100,32000);
+    if(chip.Read(0)&0x10)return false;
+    // Real CPU register decoding and save-state stream cursor.
+    auto image=BuildSelfTestRom();CMemFileIO io;io.Open(image.data(),image.size());
+    SnesRom rom;if(rom.LoadRom(&io)!=Emu::Rom::LOADERROR_NONE)return false;
+    SnesSystem sys;sys.SetSnesRom(&rom);sys.Reset();
+    if(!sys.AttachMSU1(stem.c_str()))return false;
+    auto *cpu=sys.GetCpu();
+    if(SNCPURead8(cpu,0x802002)!='S')return false;
+    SNCPUWrite8(cpu,0x002000,5);SNCPUWrite8(cpu,0x802003,0);
+    auto state=std::make_unique<SnesStateT>();sys.SaveState(state.get());
+    if(SNCPURead8(cpu,0x002001)!=data[5]||!sys.RestoreState(state.get())||
+       SNCPURead8(cpu,0x802001)!=data[5])return false;
+    return true;
+}
+
 static int SelfTestCommand()
 {
-    if (!CheckActiveSCPUPollDifferential() || !CheckSCPUPollDifferential()) return 1;
+    if(!CheckSufamiAndPeripherals()){fprintf(stderr,"Sufami/input integration failed\n");return 1;}
+    puts("Sufami Turbo cartridge slots, SRAM mirrors, state and automatic input: PASS");
+    if(!CheckMSU1()){fprintf(stderr,"MSU-1 integration failed\n");return 1;}
+    puts("MSU-1 registers, data stream, PCM loop/mix/resume and state: PASS");
+    if (!CheckST010Bus()) { fprintf(stderr, "ST010 bus integration failed\n"); return 1; }
+    puts("SETA/ST010/ST011/ST018 cartridge detection, bus mirrors and savestate: PASS");
+    if (!CheckSPC7110Bus()) { fprintf(stderr, "SPC7110 bus integration failed\n"); return 1; }
+    puts("SPC7110 2/3/5 MiB cartridge maps, decompression and RTC state: PASS");
+    if (!CheckDSP3Bus()) { fprintf(stderr, "DSP-3 bus integration failed\n"); return 1; }
+    puts("DSP-3 cartridge detection, stream, map and savestate: PASS");
+    if (!CheckDSP4Bus()) { fprintf(stderr, "DSP-4 bus integration failed\n"); return 1; }
+    if (!CheckDSP4RasterIRQ()) { fprintf(stderr, "DSP-4 raster IRQ failed\n"); return 1; }
+    if (!CheckPlainWordDifferential()) return 1;
+    if (!CheckWRAMPollDifferential() || !CheckLoadPollDifferential() || !CheckCpuSpanDifferential() || !CheckActiveSCPUPollDifferential() || !CheckSCPUPollDifferential()) return 1;
     if (!CheckEmptyMathRendering()) return 1;
     if (!CheckBGFineXRendering()) return 1;
     if (!CheckMappedVRAMDMA()) return 1;
     if (!SnesPPUCheckOffset8Row()) return 1;
     puts("OPT default row: PASS (270336 tile descriptors; scalar pixel-coordinate reference)");
     if (!CheckOptMapPolicy() || !CheckOptLineRendering()) return 1;
-    if (!CheckBGScrollRendering())
+    if (!CheckEarlyNormalRendering() || !CheckBGScrollRendering())
         return 1;
     if (!CheckSDD1MapAndSpeed())
     {
@@ -1940,6 +2922,12 @@ int main(int argc, char **argv)
         Usage(argv[0]);
         return 2;
     }
+    const char *disablePlainWords = getenv("ROMLAB_DISABLE_PLAIN_WORDS");
+    if (disablePlainWords && strcmp(disablePlainWords, "1") == 0)
+        g_RomLabPlainWords = FALSE;
+    const char *disableWRAMPoll = getenv("ROMLAB_DISABLE_WRAM_POLL");
+    if (disableWRAMPoll && strcmp(disableWRAMPoll, "1") == 0)
+        g_RomLabWRAMPollFastPath = FALSE;
     std::string command = argv[1];
     if (command == "self-test")
         return SelfTestCommand();

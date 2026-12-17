@@ -1280,6 +1280,23 @@ _SNCPU_Write16_Slow:
         jr		ra					// return
         nop
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+/* Both bytes remain separate bus transactions. Avoid a second complete
+   spill/restore between the C callbacks; SA-1 retains its precise ASM path. */
+_SNCPU_Write16PlainTrap:
+        sw      ra,SP_RA0
+        SNCPU_SAVEREGSTATE()
+        move    a0,R_pCpu
+        move    a1,R_Addr
+        jal     SNCPUWrite16PlainTimed
+        move    a2,R_Data
+        move    R_Data,v0
+        lw      ra,SP_RA0
+        SNCPU_LOADREGSTATE()
+        jr      ra
+        nop
+#endif
+
 _SNCPU_Write16:
 
 _SNCPU_Write16_Fast:
@@ -1303,7 +1320,11 @@ _SNCPU_Write16_Fast:
         lh		t2,SNCPU_uBankCycle(t0)					// t2 = bank cycle count | (bRAM << 8)
         lw		t1,SNCPU_pMem(t0)						// t1 = bank addr
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+        bgez    t2,_SNCPU_Write16PlainTrap
+#else
         bgez	t2,_SNCPU_Write16_Slow					// if !RAM goto write trap
+#endif
         andi	t2,t2,0xFF								// t2 = nCycles
         addiu   R_CpuCycle,R_CpuCycle,2
 
@@ -1629,6 +1650,20 @@ _SNCPU_Read16_Slow:
         jr		ra					// return
         addiu	R_Addr,R_Addr,-1
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+_SNCPU_Read16PlainTrap:
+        sw      ra,SP_RA0
+        SNCPU_SAVEREGSTATE()
+        move    a0,R_pCpu
+        jal     SNCPURead16PlainTimed
+        move    a1,R_Addr
+        move    R_Data,v0
+        lw      ra,SP_RA0
+        SNCPU_LOADREGSTATE()
+        jr      ra
+        nop
+#endif
+
 _SNCPU_Read16:
 _SNCPU_Read16_Fast:
 #if defined(SNCPU_ASM_VARIANT_SA1)
@@ -1651,7 +1686,11 @@ _SNCPU_Read16_Fast:
         lw		t1,SNCPU_pMem(t0)						// t1 = bank addr
         lbu		t2,SNCPU_uBankCycle(t0)					// t2 = bank cycle count
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+        beq     t1,zr,_SNCPU_Read16PlainTrap
+#else
         beq		t1,zr,_SNCPU_Read16_Slow					// if bankaddr==0 goto trap
+#endif
         addu	t0,t1,R_Addr							// t0 = bank read addr +  R_Addr
         addiu   R_CpuCycle,R_CpuCycle,2
 
@@ -1882,6 +1921,9 @@ _SNCPU_Fetch8Fast:
 		bltz	R_PCCount,_SNCPU_Fetch8Update
 		addiu	R_PCCount,R_PCCount,-1
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+_SNCPU_Fetch8Mapped:
+#endif
 #if !defined(SNCPU_ASM_VARIANT_PLAIN)
 		lwu		t0,SP_PCBank
 		subu	R_Addr,R_PC,t0
@@ -1929,8 +1971,15 @@ _SNCPU_Fetch8Update:
         andi	R_PCCount, R_PC, SNCPU_BANK_MASK		// R_PCCount = PC & 0x1FFF ^ 0x1FFF
         xori	R_PCCount, R_PCCount, SNCPU_BANK_MASK
 
+#if defined(SNCPU_ASM_VARIANT_PLAIN)
+        /* The newly mapped page contains this byte by construction. */
+        addu    R_PC,t1,R_PC
+        j       _SNCPU_Fetch8Mapped
+        addiu   R_PCCount,R_PCCount,-1
+#else
 		j		_SNCPU_Fetch8Fast        					// refetch byte
         addu	R_PC,t1,R_PC  								// R_PC -> bank read addr +  R_PC
+#endif
 
 _SNCPU_Fetch8Trap:
 		lui		R_PCCount,0xC000							// invalidate PCCount
@@ -2515,24 +2564,27 @@ _SNCPUExecute_Loop:
 
         // Only count the opcode when it will execute. The terminal probe
         // above rewinds PC at Done and must not advance the 5A22 math clock.
-        addiu	R_CpuCycle,R_CpuCycle,1
-        /* The mapped opcode fetch drives the bus just like Fetch8Update.
-           The budget-exhausted terminal probe must not change open bus. */
-        sb		R_Data,SNCPU_uOpenBus
-#if !defined(SNCPU_ASM_VARIANT_PLAIN)
-        subu	R_Cycles,R_Cycles,R_PCCycles
-		SNCPU_SA1_ROM_PENALTY(R_PCCycles)
-		SNCPU_SA1_TRACK_PC(R_Addr,R_PCCycles,1)
-#endif
-
-		sll		t0, R_Data, 2							// R_Data = opcode * 4
-        addu	t0, t0, R_pOpTable  					// t0 = OpTable + opcode * 4
-        lw		t0, 0x00(t0)							// t0 -> opcode function
-
-        jr		t0
 #if defined(SNCPU_ASM_VARIANT_PLAIN)
-        subu	R_Cycles,R_Cycles,R_PCCycles
+        // Schedule independent clock/open-bus work around the dispatch-table
+        // load instead of a dependent LW/JR pair (EE Core manual 2.3.2).
+        sll     t0,R_Data,2
+        addiu   R_CpuCycle,R_CpuCycle,1
+        addu    t0,t0,R_pOpTable
+        lw      t0,0(t0)
+        subu    R_Cycles,R_Cycles,R_PCCycles
+        jr      t0
+        sb      R_Data,SNCPU_uOpenBus
 #else
+        addiu   R_CpuCycle,R_CpuCycle,1
+        sb      R_Data,SNCPU_uOpenBus
+        subu    R_Cycles,R_Cycles,R_PCCycles
+        SNCPU_SA1_ROM_PENALTY(R_PCCycles)
+        SNCPU_SA1_TRACK_PC(R_Addr,R_PCCycles,1)
+
+        sll     t0,R_Data,2
+        addu    t0,t0,R_pOpTable
+        lw      t0,0(t0)
+        jr      t0
         nop
 #endif
 

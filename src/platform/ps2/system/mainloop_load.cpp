@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdarg.h>
 #define NEWLIB_PORT_AWARE
 #include <io_common.h>
@@ -21,14 +22,18 @@
 #include "emurom.h"
 #include "mainloop.h"
 #include "mainloop_shared.h"
+#include "mainloop_iop.h"
 #include "mainloop_state.h"
 #include "mainloop_ui.h"
 #include "snes.h"
+#include "snsufami.h"
+#include <strings.h>
 #include "rendersurface.h"
 #include "texture.h"
 #include "audmixbuffer.h"
 #include "emumovie.h"
 #include "mainloop_load.h"
+#include "mainloop_input.h"
 #include "i18n.h"
 #include "embedded_irx.h"   /* HddMapPath (hdd0:/PART -> pfs0:) */
 #include "sndbglog.h"
@@ -395,6 +400,37 @@ Bool _MainLoopExecuteFile(const char *pFileName, Bool bLoadSRAM)
 	uRomCRC = (Uint32)mz_crc32(MZ_CRC32_INIT, pBuffer, (size_t)nRomBytes);
 #endif
 
+
+    if(eType==MAINLOOP_ENTRYTYPE_SNESROM && SNSufami::Mini(pBuffer,nRomBytes)){
+        // Game.st plus stbios.sfc in the same directory, optional game.slotb.st.
+        if(nBufferBytes<3*SNSufami::MiB+1){_MainLoopSetLoadError("Sufami Turbo needs a larger ROM buffer");return FALSE;}
+        char stem[1024],biosPath[1024],slotB[1040];
+        snprintf(stem,sizeof stem,"%s",pFileName);
+        char *ext=strrchr(stem,'.');if(ext)*ext=0;
+        char *slash=strrchr(stem,'/');if(!slash)slash=strrchr(stem,':');
+        size_t dir=slash?size_t(slash-stem+1):0;
+        snprintf(biosPath,sizeof biosPath,"%.*sstbios.sfc",(int)dir,stem);
+        snprintf(slotB,sizeof slotB,"%s.slotb.st",stem);
+        const unsigned a=SNSufami::RomBytes(pBuffer,nRomBytes);
+        memmove(pBuffer+SNSufami::MiB,pBuffer,a);
+        SNSufami::Expand(pBuffer+SNSufami::MiB,a);
+        int bios=_MainLoopReadBinaryData(pBuffer,SNSufami::BiosBytes+1,biosPath);
+        if(bios!=SNSufami::BiosBytes||!SNSufami::Bios(pBuffer,bios)){
+            _MainLoopSetLoadError("Sufami Turbo requires stbios.sfc (256 KiB) beside game");
+            return FALSE;
+        }
+        for(unsigned off=SNSufami::BiosBytes;off<SNSufami::MiB;off+=SNSufami::BiosBytes)
+            memcpy(pBuffer+off,pBuffer,SNSufami::BiosBytes);
+        int b=_MainLoopReadBinaryData(pBuffer+2*SNSufami::MiB,SNSufami::MiB+1,slotB);
+        if(b>0){
+            if(b>SNSufami::MiB||!SNSufami::Expand(pBuffer+2*SNSufami::MiB,b)){
+                _MainLoopSetLoadError("Invalid Sufami Turbo slot B image");
+                return FALSE;
+            }
+            nRomBytes=3*SNSufami::MiB;
+        }else nRomBytes=2*SNSufami::MiB;
+    }
+
     /* Parsers receive the exact byte count, so clearing all 8 MiB before
        every launch was redundant. Keep only a small zero guard for old
        cartridge code that may legally perform aligned look-ahead reads. */
@@ -539,6 +575,59 @@ Bool _MainLoopExecuteFile(const char *pFileName, Bool bLoadSRAM)
 		pSystem->SetRom(pRom);
 	}
 
+    if(pSystem==_pSnes){
+        char stem[1024];snprintf(stem,sizeof stem,"%s",pFileName);
+        char *ext=strrchr(stem,'.');
+        if(ext){bool gz=!strcasecmp(ext,".gz");*ext=0;if(gz){ext=strrchr(stem,'.');if(ext)*ext=0;}}
+        if(!_pSnes->AttachMSU1(stem)){
+            char uri[1024];
+            if(MainBuildHostIOPath(stem,uri,sizeof uri))_pSnes->AttachMSU1(uri);
+        }
+#if SNDBG_LOG
+        if(_pSnes->HasMSU1())DLog("[msu1-load] streaming media detected");
+#endif
+    }
+
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & (SNROM_FLAG_ST011|SNROM_FLAG_ST018)))
+    {
+        const bool st011=(_pSnesRom->m_Flags & SNROM_FLAG_ST011)!=0;
+        const char *name=st011?"st011.rom":"st018.rom";
+        const unsigned required=st011?SNST011::FirmwareBytes:SNST018::FirmwareBytes;
+        char firmwarePath[1024];
+        snprintf(firmwarePath, sizeof(firmwarePath), "%s%s%s",
+                 _MainLoop_BootDir,
+                 _MainLoop_BootDir[0] && _MainLoop_BootDir[strlen(_MainLoop_BootDir)-1]!='/' &&
+                 _MainLoop_BootDir[strlen(_MainLoop_BootDir)-1]!=':' ? "/" : "",name);
+        // Allocate one extra byte to reject oversized or padded firmware.
+        Uint8 *firmware = (Uint8 *)malloc(required+1);
+        const int bytes = firmware ? _MainLoopReadBinaryData(firmware,required+1,firmwarePath) : -1;
+        const bool loaded = bytes==(int)required &&
+                            (st011?_pSnes->LoadST011Firmware(firmware,bytes):
+                                   _pSnes->LoadST018Firmware(firmware,bytes));
+        free(firmware);
+        if(!loaded) {
+            _pSnes->SetSnesRom(NULL);
+            _MainLoopSetLoadError("%s (%u KiB) required next to ELF",name,required/1024);
+            return FALSE;
+        }
+    }
+
+#if SNDBG_LOG
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_DSP3))
+        DLog("[dsp3-load] backend=command-hle firmware=none game=%s", pFileName);
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_DSP4))
+        DLog("[dsp4-load] backend=hle firmware=none game=%s", pFileName);
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_SPC7110))
+        DLog("[spc7110-load] backend=stream-hle rtc=%d firmware=none game=%s",
+             (_pSnesRom->m_Flags & SNROM_FLAG_SPC7110_RTC)!=0, pFileName);
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_ST010))
+        DLog("[st010-load] backend=command-hle firmware=none game=%s", pFileName);
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_ST011))
+        DLog("[st011-load] backend=nec-lle firmware=external game=%s", pFileName);
+    if (pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_ST018))
+        DLog("[st018-load] backend=arm-lle firmware=external game=%s", pFileName);
+#endif
+
     if (pSystem == _pNes && !_pNes->IsRomReady())
     {
         _MainLoopSetLoadError("NES core could not initialize this cartridge");
@@ -555,6 +644,7 @@ Bool _MainLoopExecuteFile(const char *pFileName, Bool bLoadSRAM)
         }
     }
 	pSystem->Reset();
+    if(pSystem==_pSnes) _MainLoopSnesInputAutoSelect(_pSnesRom->GetRomTitle());
     if (pSystem == _pNes && !_pNes->IsRomReady())
     {
         _MainLoopSetLoadError("NES core could not reset this cartridge");

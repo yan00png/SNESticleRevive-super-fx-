@@ -49,6 +49,7 @@ public:
 			pElement->uCycle = uCycle;
 			pElement->uAddr  = uAddr;
 			pElement->uData = uData;
+			pElement->uPad = 0;
 			return TRUE;
 		} else
 		{
@@ -82,13 +83,29 @@ public:
     {
         if ((count != 2 && count != 4) || m_nCount > t_nSize - (Int32)count)
             return FALSE;
+        // The group is exactly two or four bytes. Unroll the common
+        // raster writes without changing ring layout, ordering or capacity.
         Int32 tail = m_iTail;
-        for (Uint32 i = 0; i < count; ++i) {
-            SNQueueElementT &e = m_Elements[tail];
-            e.uCycle = cycle;
-            e.uAddr = (Uint16)(base + offsets[i]);
-            e.uData = data[i];
+        SNQueueElementT &a = m_Elements[tail];
+        tail = Next(tail);
+        SNQueueElementT &b = m_Elements[tail];
+        tail = Next(tail);
+        a.uCycle = b.uCycle = cycle;
+        a.uAddr = (Uint16)(base + offsets[0]);
+        b.uAddr = (Uint16)(base + offsets[1]);
+        a.uData = data[0];
+        b.uData = data[1];
+        if (count == 4)
+        {
+            SNQueueElementT &c = m_Elements[tail];
             tail = Next(tail);
+            SNQueueElementT &d = m_Elements[tail];
+            tail = Next(tail);
+            c.uCycle = d.uCycle = cycle;
+            c.uAddr = (Uint16)(base + offsets[2]);
+            d.uAddr = (Uint16)(base + offsets[3]);
+            c.uData = data[2];
+            d.uData = data[3];
         }
         m_iTail = tail;
         m_nCount += count;
@@ -110,7 +127,7 @@ public:
 
 	inline SNQueueElementT *DequeueAtOrBefore(Uint32 uCycle)
 	{
-		if (m_nCount > 0 && (uCycle >= m_Elements[m_iHead].uCycle))
+		if (m_nCount > 0 && (Int32)(uCycle - m_Elements[m_iHead].uCycle) >= 0)
 		{
 			SNQueueElementT *pElement = &m_Elements[m_iHead];
 			m_iHead = Next(m_iHead);
@@ -119,6 +136,31 @@ public:
 		}
 		return NULL;
 	}
+
+    // Coalesce writes to the same latch on the very same master tick.
+    // No reader can observe the superseded value between equal timestamps.
+    inline Bool ReplaceSameCycle(Uint32 cycle, Uint32 addr, Uint8 data)
+    {
+        Int32 index = m_iTail;
+        for (Int32 n = 0; n < m_nCount; ++n) {
+            index = index ? index - 1 : t_nSize - 1;
+            SNQueueElementT &e = m_Elements[index];
+            if (e.uCycle != cycle) break;
+            if (e.uAddr == addr) { e.uData = data; return TRUE; }
+        }
+        return FALSE;
+    }
+
+    inline Uint32 CopyPending(SNQueueElementT *out) const
+    {
+        Int32 index = m_iHead;
+        for (Int32 n = 0; n < m_nCount; ++n) {
+            out[n] = m_Elements[index];
+            out[n].uPad = 0;
+            index = Next(index);
+        }
+        return (Uint32)m_nCount;
+    }
 
 	inline SNQueueElementT	*Dequeue()
 	{

@@ -26,6 +26,7 @@ static Uint32 next()
 }
 
 static Uint64 hash = 14695981039346656037ULL;
+static bool guestStateOnly = false;
 static void digest(const void *p, size_t size)
 {
     const Uint8 *bytes = static_cast<const Uint8 *>(p);
@@ -59,12 +60,15 @@ static void state(const SNGSU &g, const Uint8 *ram, size_t n)
     FIELD(m_RamBufValid); FIELD(m_RamPendingAddr); FIELD(m_RamPendingData);
     FIELD(m_RamDelay); FIELD(m_PipelineFetchClocks); FIELD(m_LastStepClocks);
     FIELD(m_nCycleBudget); FIELD(m_LastClockSelect); FIELD(m_MasterClockRemainder);
-    FIELD(m_Runaway); FIELD(m_WatchdogReported); FIELD(m_Pipeline);
+    // Retirement/watchdog counters exist for diagnostics only. Retain them
+    // for same-mode A/B tests; omit them when comparing build modes.
+    if (!guestStateOnly) { FIELD(m_Runaway); FIELD(m_WatchdogReported); }
+    FIELD(m_Pipeline);
     FIELD(m_PCModified); FIELD(m_LastRamAddr); FIELD(m_Color);
     FIELD(m_POR); FIELD(m_PixColor); FIELD(m_PixFlags);
     FIELD(m_PixOffset); FIELD(m_Cache); FIELD(m_CacheValid);
 #if SNDBG_LOG
-    FIELD(m_Diag);
+    if (!guestStateOnly) { FIELD(m_Diag); }
 #endif
 #undef FIELD
     digest(ram, n);
@@ -93,6 +97,9 @@ static void compareFixture()
         g.m_R[15] = (Uint16)(0x8000 + (next() & 0x1ff));
         g.m_CBR = trial == 3 ? 0 : 0x8000;
         g.m_PBR = (Uint8)(trial == 2 ? 0x70 : (next() & 0x7f));
+#if SNGSU_BOUND_CODE
+        g.BindProgramBank();
+#endif
         g.m_CacheValid = next();
         for (auto &v : g.m_Cache) v = (Uint8)next();
         g.m_bGo = TRUE;
@@ -142,6 +149,84 @@ static void compareFixture()
     }
     printf("differential: %u opcode/prefix/clock/revision cases, %u snapshots, %016llx\n",
            cases, cases * 9, (unsigned long long)hash);
+}
+
+// Force the register-only span entry; the normal random fixture starts
+// with pending bus events, which can hide errors in a no-event backend.
+static void compareRegisterSpans()
+{
+    Uint8 rom[1024], ram[512];
+    unsigned cases = 0;
+    for (unsigned speed = 0; speed < 2; ++speed)
+    for (unsigned prefix = 0; prefix < 8; ++prefix)
+    for (unsigned op = 0; op < 256; ++op)
+    for (unsigned trial = 0; trial < 8; ++trial)
+    {
+        for (auto &v : rom) v = (Uint8)next();
+        memset(ram, 0, sizeof(ram));
+        SNGSU g;
+        g.SetMemory(rom, sizeof(rom), ram, sizeof(ram));
+        g.Reset();
+        for (auto &v : g.m_R) v = (Uint16)next();
+        g.m_R[15] = (Uint16)(0x8000 + (next() & 0x1ff));
+        g.m_CBR = (trial & 1) ? 0 : 0x8000;
+        g.m_PBR = 0;
+        g.BindProgramBank();
+        g.m_CacheValid = (trial & 2) ? 0xffffffffu : next();
+        for (auto &v : g.m_Cache) v = (Uint8)next();
+        g.m_CLSR = speed;
+        g.m_bGo = TRUE;
+        g.m_bAlt1 = prefix & 1; g.m_bAlt2 = (prefix >> 1) & 1; g.m_bB = (prefix >> 2) & 1;
+        g.m_Sreg = next() & 15; g.m_Dreg = next() & 15;
+        g.m_bCY = next() & 1; g.m_bOV = next() & 1;
+        g.WriteZS(next() & 1, next() & 1);
+        g.m_Pipeline = (Uint8)op;
+        g.m_PipelineFetchClocks = (trial & 1) ? 6 - speed : 2 - speed;
+        g.m_RomDelay = g.m_RamDelay = 0;
+        g.RunCycles(4 + next() % 48);
+        state(g, ram, sizeof(ram));
+        for (unsigned slice = 0; slice < 3; ++slice)
+        {
+            g.RunMasterCycles(1 + next() % 51);
+            state(g, ram, sizeof(ram));
+        }
+        ++cases;
+    }
+    printf("register spans: %u cases, %u snapshots, %016llx\n",
+           cases, cases * 4, (unsigned long long)hash);
+}
+
+static void comparePixelAddr()
+{
+    // Independent arithmetic formula, including the OBJ override.
+    SNGSU g; g.Reset();
+    for (unsigned mode = 0; mode < 4; ++mode)
+    for (unsigned height = 0; height < 4; ++height)
+    for (unsigned obj = 0; obj < 2; ++obj)
+    for (unsigned x = 0; x < 256; ++x)
+    for (unsigned y = 0; y < 256; ++y)
+    {
+        // Address is already exercised by the memory fixture; compute
+        // all tile cases via an equivalent single PLOT flush below.
+        // Avoid accessing private inline methods across translation units.
+        if ((x & 7) || (y & 7)) continue;
+        g.m_SCMR = mode | ((height & 1) << 2) | ((height & 2) << 4);
+        g.m_POR = obj ? 16 : 0;
+        g.m_SCBR = (x ^ y) & 255;
+        g.m_PixOffset[0] = (y << 5) | (x >> 3);
+        g.m_PixFlags[0] = 255;
+        memset(g.m_PixColor[0], 0xff, 8);
+        g.m_RomDelay = g.m_RamDelay = 0;
+        g.PixFlush(0);
+        const unsigned bpp = mode == 0 ? 2 : mode == 3 ? 8 : 4;
+        const unsigned ht = obj ? 3 : height;
+        const unsigned tile = ht != 3 ? (x / 8) * (16 + ht * 4) + y / 8
+          : (y / 128) * 512 + (x / 128) * 256 + ((y / 8) % 16) * 16 + (x / 8) % 16;
+        const unsigned last = bpp - 1;
+        const unsigned expected = tile * 8 * bpp + (g.m_SCBR * 1024u) + (last / 2) * 16 + last % 2;
+        if (g.m_RamPendingAddr != expected) { fprintf(stderr,"pixel address mismatch\n"); abort(); }
+    }
+    puts("pixel address: 32768 tile origins, all layouts, PASS");
 }
 
 // Compare buffer writes and pixel caches across all coverage masks,
@@ -203,6 +288,8 @@ static void compareOperandEdges()
     for (unsigned off : {0u, 13u, 14u, 15u, 16u, 30u, 31u, 510u, 511u, 512u, 65535u})
     for (unsigned valid : {0u, 1u, 3u, 0x80000000u, 0xffffffffu})
     for (unsigned bank : {0u, 0x70u})
+    for (unsigned opcode : {0xa0u, 0xf0u})
+    for (unsigned events : {0u, 1u})
     {
         for (auto &v : rom) v = (Uint8)next();
         for (auto &v : ram) v = (Uint8)next();
@@ -213,23 +300,26 @@ static void compareOperandEdges()
         g.m_CBR = 0xfff0;
         g.m_R[15] = (Uint16)(g.m_CBR + off);
         g.m_PBR = (Uint8)bank;
+#if SNGSU_BOUND_CODE
+        g.BindProgramBank();
+#endif
         g.m_CacheValid = valid;
         for (auto &v : g.m_Cache) v = (Uint8)next();
         for (unsigned i = 0; i < 15; ++i) g.m_R[i] = (Uint16)next();
         g.m_bGo = TRUE;
         g.m_CLSR = speed;
         g.m_bAlt1 = mode & 1; g.m_bAlt2 = mode >> 1;
-        g.m_Pipeline = (Uint8)(0xf0 | reg);
+        g.m_Pipeline = (Uint8)(opcode | reg);
         g.m_PipelineFetchClocks = 1 + next() % 96;
         g.m_RomPendingBank = 0;
         g.m_RomPendingAddr = (Uint16)next();
-        g.m_RomDelay = 1 + next() % 6;
-        g.m_bRomRead = TRUE;
-        g.m_RamDelay = 1 + next() % 6;
-        g.m_RamBufValid = TRUE;
+        g.m_RomDelay = events ? 1 + next() % 6 : 0;
+        g.m_bRomRead = events != 0;
+        g.m_RamDelay = events ? 1 + next() % 6 : 0;
+        g.m_RamBufValid = events != 0;
         g.m_RamPendingAddr = next() & 511;
         g.m_RamPendingData = (Uint8)next();
-        g.RunCycles(1);
+        g.RunCycles(events ? 1 : 4);
         state(g, ram, sizeof(ram));
         g.RunCycles(256);
         state(g, ram, sizeof(ram));
@@ -626,6 +716,9 @@ static void compareRomBankEdges()
         for (unsigned addr : {0u,1u,0x7ffeu,0x7fffu,0x8000u,0x8001u,0xfffeu,0xffffu})
         {
             g.m_PBR = bank;
+#if SNGSU_BOUND_CODE
+            g.BindProgramBank();
+#endif
             Uint8 code = g.RawCodeRead(addr);
             Uint8 data = g.RomReadByte(bank, addr);
             digest(&code, 1); digest(&data, 1);
@@ -633,6 +726,52 @@ static void compareRomBankEdges()
         }
     }
     printf("ROM bank edges: %u cases, %016llx\n", count, (unsigned long long)hash);
+}
+
+// Exercise the actual byte fetch after public PBR and revision writes,
+// not merely the raw reference mapping. Bank switches must invalidate the
+// host binding but must not invent a guest cache fill or change fetch timing.
+static void compareProgramBinding()
+{
+    static Uint8 rom[0x20000], ram[0x20000];
+    for (auto &v : rom) v = (Uint8)next();
+    for (auto &v : ram) v = (Uint8)next();
+    SNGSU g;
+    unsigned cases = 0;
+    for (unsigned romSize : {0u, 1u, 17u, 0x8000u, 0x20000u})
+    for (unsigned ramSize : {0u, 1u, 17u, 0x8000u, 0x10000u, 0x20000u})
+    {
+        g.SetMemory(romSize ? rom : NULL, romSize, ramSize ? ram : NULL, ramSize);
+        g.Reset();
+        for (unsigned revision : {1u, 4u})
+        {
+            g.SetVersion(revision); // also changes RAM decoding
+            for (unsigned bank = 0; bank < 128; ++bank)
+            for (unsigned addr : {0u, 0x7fffu, 0x8000u, 0xffffu})
+            for (unsigned speed : {0u, 1u})
+            {
+                g.WriteReg(0x3034, bank);
+                g.WriteReg(0x3039, speed);
+                g.m_CBR = (Uint16)((addr + 0x1000u) & 0xfff0u);
+                g.m_R[15] = addr;
+                g.m_Pipeline = 1; // NOP, retire exactly one instruction
+                g.m_PipelineFetchClocks = 2 - speed;
+                g.m_bGo = TRUE;
+                const Uint8 expected = g.RawCodeRead(addr);
+                g.Run(1);
+                if (g.m_Pipeline != expected || g.m_PipelineFetchClocks != (Int32)(6-speed) ||
+                    g.m_R[15] != (Uint16)(addr+1) || g.m_CacheValid)
+                {
+                    fprintf(stderr, "PBR binding mismatch bank=%02x addr=%04x rev=%u rom=%u ram=%u\n",
+                            bank, addr, revision, romSize, ramSize);
+                    exit(1);
+                }
+                digest(&g.m_Pipeline, sizeof(g.m_Pipeline));
+                ++cases;
+            }
+        }
+    }
+    printf("Program bank binding: %u cases, %016llx\n", cases, (unsigned long long)hash);
 }
 
 static void benchmark()
@@ -694,8 +833,10 @@ static void benchmark()
     }
     }
 }
-int main(int argc, char **)
+int main(int argc, char **argv)
 {
-    if (argc == 1) { compareFixture(); compareMemory(); compareOperandEdges(); compareFlagEdges(); comparePairEdges(); compareEventEdges(); compareBlockEdges(); compareWideBlockEdges(); compareExactKernelEdges(); compareRomBankEdges(); }
+    guestStateOnly = argc == 2 && strcmp(argv[1], "--guest-state") == 0;
+    if (argc == 1 || guestStateOnly) { compareFixture(); compareRegisterSpans(); comparePixelAddr(); compareMemory(); compareOperandEdges(); compareFlagEdges(); comparePairEdges(); compareEventEdges(); compareBlockEdges(); compareWideBlockEdges(); compareExactKernelEdges(); compareRomBankEdges(); compareProgramBinding(); }
     benchmark();
+    return 0;
 }

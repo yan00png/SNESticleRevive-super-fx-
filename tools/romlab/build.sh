@@ -7,7 +7,11 @@ CC=${CC:-cc}
 CXX=${CXX:-c++}
 SANITIZE=${ROMLAB_SANITIZE:-0}
 DIAGNOSTICS=${ROMLAB_DIAGNOSTICS:-0}
+TARGET_PROFILE=${ROMLAB_TARGET_PROFILE:-0}
 GSU_BLOCKS=${ROMLAB_GSU_BLOCKS:-1}
+GSU_REGISTER_SPAN=${ROMLAB_GSU_REGISTER_SPAN:-0}
+GSU_JIT=${ROMLAB_GSU_JIT:-0}
+GSU_OPT_LEVEL=${ROMLAB_GSU_OPT_LEVEL:-2}
 BG_CACHE=${ROMLAB_BG_CACHE:-1}
 BG_CACHE_OPT=${ROMLAB_BG_CACHE_OPT:-1}
 BG_CACHE_MODE2_NORMAL=${ROMLAB_BG_CACHE_MODE2_NORMAL:-1}
@@ -24,12 +28,25 @@ fi
 if [[ ! "$BG_CACHE_OPT" =~ ^[01]$ || ! "$BG_CACHE_MODE2_NORMAL" =~ ^[01]$ ]]; then
     echo "Mode 2 cache options must be 0 or 1" >&2; exit 2
 fi
+if [[ ! "$GSU_OPT_LEVEL" =~ ^[23]$ ]]; then
+    echo "ROMLAB_GSU_OPT_LEVEL must be 2 or 3" >&2; exit 2
+fi
+if [[ ! "$GSU_JIT" =~ ^[01]$ ]]; then
+    echo "ROMLAB_GSU_JIT must be 0 or 1" >&2; exit 2
+fi
+if [[ ! "$GSU_REGISTER_SPAN" =~ ^[01]$ ]]; then
+    echo "ROMLAB_GSU_REGISTER_SPAN must be 0 or 1" >&2; exit 2
+fi
 if [[ "$GSU_BLOCKS" != 0 && "$GSU_BLOCKS" != 1 ]]; then
     echo "ROMLAB_GSU_BLOCKS must be 0 or 1" >&2
     exit 1
 fi
 if [[ "$DIAGNOSTICS" != 0 && "$DIAGNOSTICS" != 1 && "$DIAGNOSTICS" != 2 ]]; then
     echo "ROMLAB_DIAGNOSTICS must be 0, 1 or 2" >&2
+    exit 2
+fi
+if [[ ! "$TARGET_PROFILE" =~ ^[01]$ ]] || [[ "$TARGET_PROFILE" == 1 && "$DIAGNOSTICS" != 0 ]]; then
+    echo "ROMLAB_TARGET_PROFILE must be 0 or 1 (1 requires diagnostics=0)" >&2
     exit 2
 fi
 if [[ "$BG_CHR_CACHE" != 0 && "$BG_CHR_CACHE" != 1 ]]; then
@@ -68,8 +85,12 @@ DEFS=(
     -DCODE_DEBUG=0
     -DCODE_PROFILE=0
     -DSNGSU_CACHED_BLOCKS="$GSU_BLOCKS"
+    -DSNGSU_REGISTER_SPAN="$GSU_REGISTER_SPAN"
+    -DSNGSU_JIT="$GSU_JIT"
+    -DSNGSU_JIT_TEST="$GSU_JIT"
     -DSNDBG_LOG="$([[ "$DIAGNOSTICS" == 0 ]] && echo 0 || echo 1)"
     -DSNDBG_DEEP="$([[ "$DIAGNOSTICS" == 2 ]] && echo 1 || echo 0)"
+    -DSNES_TARGET_PROFILE="$TARGET_PROFILE"
     -DSNESTICLE_ROMLAB=1
     -DSNPPU_OBJ_CACHE="$OBJ_CACHE"
     -DSNPPU_BG_CHR_CACHE="$BG_CHR_CACHE"
@@ -136,6 +157,7 @@ CPP_SOURCES=(
     src/snes/core/sndsp1.cpp
     src/snes/core/sndsp2.cpp
     src/snes/core/sndsp4.cpp
+    src/snes/core/dsp4/Dsp4.cpp
     src/snes/core/snes.cpp
     src/snes/core/snesreg.cpp
     src/snes/core/sngsu.cpp
@@ -196,7 +218,11 @@ done
 
 for source in "${CPP_SOURCES[@]}"; do
     object="$BUILD/${source//\//_}.o"
-    launch "$CXX" "${CXXFLAGS[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
+    extra_flags=()
+    if [[ "$source" == src/snes/core/sngsu.cpp && "$SANITIZE" == 0 ]]; then
+        extra_flags+=("-O$GSU_OPT_LEVEL")
+    fi
+    launch "$CXX" "${CXXFLAGS[@]}" "${extra_flags[@]}" "${DEFS[@]}" "${INCLUDES[@]}" \
         -c "$ROOT/$source" -o "$object"
     OBJECTS+=("$object")
 done

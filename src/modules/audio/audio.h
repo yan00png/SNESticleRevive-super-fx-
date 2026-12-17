@@ -31,10 +31,12 @@ void Aud_EnqueueAsync(short *left, short *right, int size);
 void Aud_Wait();
 
 int  Aud_IsInitialized();
-/* Poll/launch at most one audio RPC without waiting for the IOP queue. */
+/* Service pending PCM; startup/rebuffer control may issue a synchronous RPC. */
 void Aud_Service(void);
 /* Opportunistic service: no idle query or synchronous start. */
 void Aud_ServicePending(void);
+/* Host-only playback step in Q15 (32768 = original PCM). */
+void Aud_SetGameRate(unsigned int rate);
 
 typedef struct AudOutputStatsT {
     unsigned int queued_ee_frames, queued_iop_frames;
@@ -43,6 +45,8 @@ typedef struct AudOutputStatsT {
     unsigned int missed_refills;
     unsigned int submitted_frames, accepted_frames, zero_accepts, partial_accepts;
     unsigned int stats_launches, pending_services, inflight_frames, rpc_pending;
+    unsigned int rebuffer_count, rebuffering;
+    unsigned int game_rate_q15, game_input_frames, game_output_frames;
 } AudOutputStatsT;
 /* Last completed telemetry, no RPC. Returns 0 when unsupported/unavailable. */
 int Aud_GetOutputStats(AudOutputStatsT *stats);

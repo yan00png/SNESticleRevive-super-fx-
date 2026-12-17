@@ -290,18 +290,17 @@ void SnesPPURender::RenderLine(Int32 iLine)
 			break;
 
 		}
-		m_iLastRenderedLine = iLine;
 	}
 }
 
-Uint8 SnesPPURender::GetInternalCGRAMAddress(Uint32 uLine, Uint32 uHClock)
+Uint16 SnesPPURender::GetInternalCGRAMAddress(Uint32 uLine, Uint32 uHClock)
 {
 	/* Revive renders a whole scanline at once, but its 8-bit main buffer keeps
 	   the actual CGRAM index selected for every output pixel.  After SyncPPU()
 	   this is a substantially better model of the live palette bus than using
 	   the CPU CGADD register (and costs no per-pixel side buffer). */
 	if (!m_pRenderInfo || m_iLastRenderedLine != (Int32)uLine)
-		return 0;
+		return 0xFFFF;
 
 	Int32 iX = (Int32)(uHClock >> 2) - 22;
 	if (iX < 0) iX = 0;
@@ -559,6 +558,21 @@ static Bool bPrint = TRUE;
 
 		// render line
 		RenderLine8(iLine, pRenderInfo);
+		m_iLastRenderedLine = iLine;
+
+#if CODE_PLATFORM == CODE_PS2
+        /* Palette entry zero is the real backdrop, not transparent RGB.
+           Guard its shadow against a stale transient palette after a
+           mode/fade transition. Do not substitute black or change CGRAM. */
+        const Uint16 backdrop = m_pPPU->GetCGData()[0];
+        if (pBlendInfo->Pal->Color32[0] != SNPPUColorConvert15to32(backdrop))
+        {
+            m_pBlend->UpdatePaletteEntry(pBlendInfo, 0, backdrop, m_pPPU->GetIntensity());
+#if SNDBG_LOG
+            ++g_DbgCGRAMBackdropRepairs;
+#endif
+        }
+#endif
 
 #if SNDBG_LOG
 		Uint32 _tColorMath = ProfCtrGetCycle();
@@ -567,12 +581,14 @@ static Bool bPrint = TRUE;
 #if CODE_PLATFORM == CODE_PS2
 		/* If no main-screen source is selected by CGADSUB, the sub screen and
 		   all add/sub masks are mathematically unable to change the result.
-		   With main clipping disabled and brightness at 15, the GS can expand
-		   the indexed main line directly into the output texture. */
+		   With main clipping disabled, the GS can expand the indexed main
+		   line directly using a palette at the current brightness. */
 		bDirectMain = !bPseudoHiresSimple && !bMode56HiresSimple &&
 		              (pRegs->cgadsub & 0x3F) == 0 &&
 		              (pRegs->cgwsel & 0xC0) == 0 &&
-		              m_pPPU->GetIntensity() == 15;
+                      (m_pPPU->GetIntensity() == 15 ||
+                       (!(pRegs->setini & SNESPPU_SETINI_PSEUDOHIR) &&
+                        uBGMode != 5 && uBGMode != 6));
 		/* CGWSEL.1 clear selects the fixed colour as the colour-math
 		   operand.  In normal-resolution modes TS is not part of the picture,
 		   so the PS2 backend can omit its empty texture while retaining the
@@ -644,12 +660,12 @@ static Bool bPrint = TRUE;
 
 #if CODE_PLATFORM == CODE_PS2
 		/* CGADSUB selects sources, not necessarily visible pixels. Once the
-		   effective math mask is empty, an unclipped, full-brightness normal
+		   effective math mask is empty, an unclipped normal
 		   line has exactly the same result as palette-expanded main pixels.
 		   Native/pseudo hires still need both screens as visible dots. */
 		if (!bDirectMain && !(pRegs->setini & SNESPPU_SETINI_PSEUDOHIR) &&
 		    (pRegs->bgmode & 7) != 5 && (pRegs->bgmode & 7) != 6 &&
-		    (pRegs->cgwsel & 0xC0) == 0 && m_pPPU->GetIntensity() == 15 &&
+		    (pRegs->cgwsel & 0xC0) == 0 &&
 		    (SNMaskIsEmpty(&ColorMask[1]) ||
 		     SnesPPUMathIsIdentity(&ColorMask[1], &ColorMask[2],
 		        &pRenderInfo->SubAddSubMask, (pRegs->cgwsel & 0x02u) != 0,
@@ -716,6 +732,7 @@ static Bool bPrint = TRUE;
 		}
 		else if (bPseudoHiresSimple)
 		{
+			m_iLastRenderedLine = -1; // indexed data is replaced by a transient CLUT
 			Uint16 PseudoCGRAM[256] _ALIGN(16);
 			Int32 i;
 			_SnesPPUBuildPseudoHiresLine(

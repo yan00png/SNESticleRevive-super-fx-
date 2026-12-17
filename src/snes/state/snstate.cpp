@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "types.h"
 #include "console.h"
 #include "snes.h"
@@ -70,11 +71,56 @@ void SnesSystem::SaveState(SnesStateT *pState)
 	m_SpcDsp.SaveState(&pState->SPCDSP);
 	m_SpcDspMixer.SaveState(&pState->SPCDSP);
 	m_SpcIO.SaveState(&pState->SPCIO);
+    m_SpcIO.SavePortState(&pState->APUPorts);
 	m_SA1.SaveState(&pState->SA1);
 
 	// save memory state
 	memcpy(pState->Ram, m_Ram, sizeof(pState->Ram));
-	memcpy(pState->SRam, m_SRam, sizeof(pState->SRam));
+	if (m_pDsp == &m_DSP4)
+	{
+		// Refuse to overwrite any addressable SRAM, even on unusual ROM headers.
+		if (m_uSramSize <= SNStateDSP4Offset)
+		{
+			memcpy(pState->SRam, m_SRam, SNStateDSP4Offset);
+			m_DSP4.SaveState(pState->SRam + SNStateDSP4Offset, SNDSP4::StateBytes);
+		}
+	}
+	else if(m_pDsp==&m_DSP3) {
+        if(m_uSramSize<=SNStateDSP3Offset) {
+            memcpy(pState->SRam,m_SRam,SNStateDSP3Offset);
+            m_DSP3.SaveState(pState->SRam+SNStateDSP3Offset,SNDSP3::StateBytes);
+        }
+    }
+    else if(m_bSPC7110) {
+        constexpr size_t offset=SNES_SRAMSIZE-4096;
+        static_assert(sizeof(SNSPC7110::Chip::State)+sizeof(SNSPC7110::RTC4513::State)<=4096,"SPC7110 state fits");
+        memcpy(pState->SRam,m_SRam,offset);
+        const auto chip=m_SPC7110.GetState();
+        memcpy(pState->SRam+offset,&chip,sizeof(chip));
+        const auto rtc=m_RTC4513.GetState();
+        memcpy(pState->SRam+offset+sizeof(chip),&rtc,sizeof(rtc));
+    }
+    else if(m_ST018.Ready()) {
+        constexpr size_t offset=SNES_SRAMSIZE-32768;
+        static_assert(sizeof(SNST018::State)<=32768,"ST018 state fits reserved SRAM tail");
+        if(m_uSramSize<=offset) {
+            memcpy(pState->SRam,m_SRam,offset);
+            const auto &chip=m_ST018.GetState();
+            memcpy(pState->SRam+offset,&chip,sizeof(chip));
+        }
+    }
+    else if(m_ST011.Ready()) {
+        memcpy(pState->SRam,m_SRam,SNST011::RamBytes);
+        const auto &chip=m_ST011.GetState();
+        memcpy(pState->SRam+SNST011::RamBytes,&chip,sizeof(chip));
+    }
+    else
+        memcpy(pState->SRam, m_SRam, sizeof(pState->SRam));
+
+    if(m_MSU1.Enabled() && m_uSramSize<=SNStateMSU1Offset){
+        const auto msu=m_MSU1.GetState();
+        memcpy(pState->SRam+SNStateMSU1Offset,&msu,sizeof(msu));
+    }
 
     // copy spc ram
     pState->SPC.bRomEnable = m_Spc.bRomEnable;
@@ -86,10 +132,59 @@ void SnesSystem::SaveState(SnesStateT *pState)
 
 Bool SnesSystem::RestoreState(SnesStateT *pState)
 {
-	if (memcmp(pState->Tag, "SNS", 4))
+    if (!pState || memcmp(pState->Tag, "SNS", 4))
 	{
 		return FALSE;
 	}
+
+	// Validate all pending port events before modifying the live machine.
+    const Uint32 savedSpcTime = (Uint32)pState->SPC.Counter[SNSPC_COUNTER_TOTAL] -
+                              (Uint32)pState->SPC.Cycles;
+    if (!SNSpcIO::ValidatePortState(&pState->APUPorts, savedSpcTime))
+        return FALSE;
+
+    // Validate the chip extension before altering CPU, RAM or PPU. Legacy
+	// DSP4 snapshots have no marker and are never silently resumed.
+	if (m_pDsp == &m_DSP4 &&
+	    (m_uSramSize > SNStateDSP4Offset ||
+	     !m_DSP4.RestoreState(pState->SRam + SNStateDSP4Offset, SNDSP4::StateBytes)))
+		return FALSE;
+
+    if(m_pDsp==&m_DSP3 && (m_uSramSize>SNStateDSP3Offset ||
+       !m_DSP3.RestoreState(pState->SRam+SNStateDSP3Offset,SNDSP3::StateBytes))) return FALSE;
+    if(m_MSU1.Enabled()){
+        SNMSU1::State msu;
+        if(m_uSramSize>SNStateMSU1Offset)return FALSE;
+        memcpy(&msu,pState->SRam+SNStateMSU1Offset,sizeof(msu));
+        if(!m_MSU1.Restore(msu))return FALSE;
+    }
+    if(m_bSPC7110) {
+        SNSPC7110::Chip::State chip;
+        memcpy(&chip,pState->SRam+SNES_SRAMSIZE-4096,sizeof(chip));
+        SNSPC7110::RTC4513::State rtc;
+        memcpy(&rtc,pState->SRam+SNES_SRAMSIZE-4096+sizeof(chip),sizeof(rtc));
+        // Validate temporaries before touching the live chip.
+        SNSPC7110::RTC4513 checked;
+        if(!checked.Restore(rtc)||!m_SPC7110.Restore(chip)) return FALSE;
+        m_RTC4513=checked;
+        RemapSPC7110();
+    }
+    if(m_ST018.Ready()) {
+        constexpr size_t offset=SNES_SRAMSIZE-32768;
+        if(m_uSramSize>offset) return FALSE;
+        // The EE stack is limited; keep the 16 KiB transient chip copy off it.
+        SNST018::State *chip=(SNST018::State*)malloc(sizeof(SNST018::State));
+        if(!chip) return FALSE;
+        memcpy(chip,pState->SRam+offset,sizeof(*chip));
+        const bool restored=m_ST018.Restore(*chip);
+        free(chip);
+        if(!restored) return FALSE;
+    }
+    if(m_ST011.Ready()) {
+        SNST011::State chip;
+        memcpy(&chip,pState->SRam+SNST011::RamBytes,sizeof(chip));
+        if(!m_ST011.Restore(chip)) return FALSE;
+    }
 
 	m_uFrame = pState->uFrame;
 	m_uLine  = pState->uLine;
@@ -133,11 +228,35 @@ Bool SnesSystem::RestoreState(SnesStateT *pState)
 	m_SpcDsp.RestoreState(&pState->SPCDSP);
 	m_SpcDspMixer.RestoreState(&pState->SPCDSP);
 	m_SpcIO.RestoreState(&pState->SPCIO);
+    if (pState->APUPorts.magic)
+        m_SpcIO.RestorePortState(&pState->APUPorts);
+    else
+    {
+        // Historical snapshots synchronized frame-relative counters and
+        // could accumulate total-clock drift. Rebase only the SPC clock
+        // and its timer epochs, retaining the saved within-frame phase.
+        const Uint32 cpuFrame = (Uint32)SNCPUGetCounter(&m_Cpu, SNCPU_COUNTER_FRAME);
+        const Uint32 spcFrame = (Uint32)SNSPCGetCounter(&m_Spc, SNSPC_COUNTER_FRAME);
+        Int32 phase = (Int32)(cpuFrame - spcFrame);
+        if (phase < -4096 || phase > 4096) phase = 0;
+        const Uint32 target = (Uint32)SNCPUGetCounter(&m_Cpu, SNCPU_COUNTER_TOTAL) - (Uint32)phase;
+        const Uint32 shift = target - savedSpcTime;
+        m_Spc.Counter[SNSPC_COUNTER_TOTAL] = (Int32)((Uint32)m_Spc.Counter[SNSPC_COUNTER_TOTAL] + shift);
+        for (Uint32 i = 0; i < 3; ++i)
+            m_SpcIO.m_Regs.spc_timer[i].iCycleSync =
+                (Int32)((Uint32)m_SpcIO.m_Regs.spc_timer[i].iCycleSync + shift);
+    }
 
 	// Restore shared RAM before rebuilding the SA-1 maps, because BW-RAM is
 	// backed by m_SRam and the coprocessor keeps only that live pointer.
 	memcpy(m_Ram, pState->Ram, sizeof(m_Ram));
-	memcpy(m_SRam, pState->SRam, sizeof(m_SRam));
+	const size_t restoredRamBytes=
+	       m_pDsp == &m_DSP4 ? SNStateDSP4Offset :
+           m_pDsp == &m_DSP3 ? SNStateDSP3Offset :
+           m_bSPC7110 ? SNES_SRAMSIZE-4096 :
+           m_ST011.Ready() ? SNST011::RamBytes :
+           m_ST018.Ready() ? SNES_SRAMSIZE-32768 : sizeof(m_SRam);
+    memcpy(m_SRam,pState->SRam,m_MSU1.Enabled() && restoredRamBytes>SNStateMSU1Offset?SNStateMSU1Offset:restoredRamBytes);
 	if (m_bSA1)
 	{
 		m_SA1.SetMemory(m_pRom ? m_pRom->GetData() : NULL,
@@ -210,9 +329,8 @@ void SNSpcIO::SaveState(struct SNStateSPCIOT *pState)
 void SNSpcIO::RestoreState(struct SNStateSPCIOT *pState)
 {
 	m_Regs = pState->Regs;
-	/* The legacy state format never serialized sub-cycle APUIO work. */
+	/* The top-level state restores the optional port history separately. */
 	ResetCpuPortPending();
-	m_Queue.Reset();
 }
 
 void SnesDMAC::SaveState(struct SNStateDMACT *pState)

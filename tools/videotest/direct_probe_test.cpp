@@ -99,6 +99,22 @@ int main()
             if(j%8==2) {on[j]=255; math[j]=255; half[j]=0;}
             if(j%8==3) {on[j]=255; math[j]=255; half[j]=255;}
         }
+        // Exercise uniform transparent/opaque subscreen cells, mixed
+        // main indices, flat main cells and zero operands at all levels.
+        palette[0] = 0x00000000;
+        palette[1] = 0x80000000;
+        for (unsigned j=0; (scenario&2) && j<32;++j)
+        {
+            if (j%4 == 0 || j%4 == 2)
+                memset(index+j*8, (j+scenario)&255u, 8);
+            if (j%4 != 1)
+                memset(sub+j*8, j%3 == 0 ? 0 : j%3 == 1 ? 1 : 9, 8);
+            if (j%4 == 2 || j%4 == 3)
+            {
+                on[j]=math[j]=255;
+                half[j]=(scenario&1)?255:0;
+            }
+        }
         for(unsigned j=0;j<256;++j) packed[j]=SnesPPUProbePack(SnesPPUProbePalette(palette,j));
         for(unsigned carrier=0;carrier<2;++carrier)
         for(unsigned fixed=0;fixed<2;++fixed)
@@ -121,6 +137,29 @@ int main()
         else SnesPPUProbeComposeFast<false>(out+1,index,sub,lut,packed,0,0,0,0,false,false,intensity);
         for(unsigned x=0;x<256;++x) assert(out[x+1]==reference[x]);
     }
+    // A corrupted shadow LUT must restore the actual backdrop, including
+    // intentionally blue/nonblack skies, never force palette index zero to black.
+    for(unsigned carrier=0;carrier<2;++carrier)
+    {
+        SnesPPUProbePaletteTables tables;
+        SnesPPUProbeFixedCache bound;
+        bound.Reset();
+        tables.Rebuild(palette,carrier,bound);
+        const Uint32 colors[] = {0,0x00fa3234u,0x00123456u};
+        for(Uint32 c : colors)
+        {
+            tables.Set(0,c,carrier,bound);
+            assert(!tables.RepairBackdrop(c,carrier,bound));
+            tables.lut[0] ^= 0x1234;
+            assert(tables.RepairBackdrop(c,carrier,bound));
+            assert(tables.lut[0] == SnesPPUProbeCarrier(c,carrier));
+            tables.packed[0] ^= 0x1234;
+            assert(tables.RepairBackdrop(c,carrier,bound));
+            assert(tables.packed[0] == SnesPPUProbePack(c));
+            assert(!tables.RepairBackdrop(c,carrier,bound));
+        }
+    }
+    std::puts("backdrop shadow coherence: both carriers, black and colored backgrounds PASS");
     // Persistent effect cache: repeated lines, same palette index after
     // CGRAM changes, collisions, half flag, effect and format changes.
     SnesPPUProbeFixedCache cache;
@@ -235,6 +274,81 @@ int main()
             assert(out[0]==0x12345678 && out[257]==0x87654321);
         }
     }
+    // Exercise the exact GS palette-table build/update API with a scratchpad
+    // lifetime: poison the 2 KiB tables between rendered frames, but keep
+    // the cache in EE RAM. A complete rebuild must restore every entry.
+    struct PaletteScratch {
+        Uint32 before[16];
+        SnesPPUProbePaletteTables tables;
+        Uint32 after[16];
+    } scratch;
+    static_assert(sizeof(SnesPPUProbePaletteTables)==2048, "scratch layout");
+    memset(scratch.before, 0x63, sizeof(scratch.before));
+    memset(scratch.after, 0x9a, sizeof(scratch.after));
+    bound.Reset();
+    for (unsigned frame=0;frame<128;++frame) {
+        bool carrier=(frame/16)&1;
+        memset(&scratch.tables, 0xed, sizeof(scratch.tables));
+        scratch.tables.Rebuild(palette,carrier,bound);
+        for (unsigned change=0;change<32;++change) {
+            unsigned idx=(frame*32+change)&255;
+            unsigned slot=(idx&~0x18u)|((idx&0x10u)>>1)|((idx&8u)<<1);
+            seed=seed*1664525u+1013904223u;
+            palette[slot]=(seed&0xffffffu)|(idx?0x80000000u:0);
+            scratch.tables.Set(idx,palette[slot],carrier,bound);
+            SnesPPUProbeBuildLut(lut,palette,carrier);
+            for(unsigned x=0;x<256;++x) {
+                index[x]=(Uint8)(x+idx);
+                assert(scratch.tables.lut[x]==lut[x]);
+                assert(scratch.tables.packed[x]==SnesPPUProbePack(SnesPPUProbePalette(palette,x)));
+            }
+            SnesPPUProbeFastDirect(out+1,index,scratch.tables.lut);
+            for(unsigned x=0;x<256;++x) assert(out[x+1]==lut[index[x]]);
+            SnesPPUProbeCompose(reference,index,sub,palette,on,math,half,
+                0x834256,true,false,15,carrier);
+            if(carrier) SnesPPUProbeComposeFast<true,true>(out+1,index,sub,scratch.tables.lut,scratch.tables.packed,on,math,half,0x834256,true,false,15,&bound);
+            else SnesPPUProbeComposeFast<false,true>(out+1,index,sub,scratch.tables.lut,scratch.tables.packed,on,math,half,0x834256,true,false,15,&bound);
+            for(unsigned x=0;x<256;++x) assert(out[x+1]==reference[x]);
+        }
+        for(unsigned x=0;x<16;++x) {
+            assert(scratch.before[x]==0x63636363u);
+            assert(scratch.after[x]==0x9a9a9a9au);
+        }
+    }
+    // Compare the new dim direct table against the old scalar compositor,
+    // including index zero alpha, both carriers, partial identity math,
+    // raster CGRAM writes and a full palette replacement between frames.
+    SnesPPUProbeDimLut dim;
+    for (unsigned frame=0;frame<64;++frame) {
+        const bool carrier = (frame / 16) & 1;
+        dim.Reset();
+        scratch.tables.Rebuild(palette,carrier,bound);
+        for (unsigned level=0;level<15;++level) {
+            for (unsigned change=0;change<4;++change) {
+                const unsigned idx = (frame*13+level*7+change)&255;
+                const unsigned slot=(idx&~0x18u)|((idx&0x10u)>>1)|((idx&8u)<<1);
+                seed=seed*1664525u+1013904223u;
+                palette[slot]=(seed&0xffffffu)|(idx?0x80000000u:0);
+                scratch.tables.Set(idx,palette[slot],carrier,bound);
+                dim.Set(idx,scratch.tables.packed[idx]);
+                for(unsigned x=0;x<256;++x) index[x]=Uint8(x+idx);
+                const Uint32 *dimLut = dim.TryGet(scratch.tables.packed,level,carrier);
+                assert((dimLut != 0) == (change != 0));
+                if (dimLut) SnesPPUProbeFastDirect(out+1,index,dimLut);
+                else if (carrier) SnesPPUProbeComposeFast<true>(out+1,index,sub,scratch.tables.lut,scratch.tables.packed,0,0,0,0,false,false,level,&bound);
+                else SnesPPUProbeComposeFast<false>(out+1,index,sub,scratch.tables.lut,scratch.tables.packed,0,0,0,0,false,false,level,&bound);
+                SnesPPUProbeCompose(reference,index,sub,palette,0,0,0,0,false,false,level,carrier);
+                for(unsigned x=0;x<256;++x) assert(out[x+1]==reference[x]);
+                memset(on,0xff,sizeof(on));
+                memset(math,0xa5,sizeof(math));
+                memset(half,0,sizeof(half));
+                SnesPPUProbeCompose(reference,index,sub,palette,on,math,half,0,true,change&1,level,carrier);
+                for(unsigned x=0;x<256;++x) assert(out[x+1]==reference[x]);
+            }
+        }
+    }
+    std::puts("dim direct LUT: 3840 lines, all dim levels, both carriers and live palette writes PASS");
+    std::puts("GS scratch palette tables: 128 rebuilds, 4096 live mutations, exact carriers and guards PASS");
     std::puts("bound fixed palette cache: 8192 lines, HDMA/CGRAM and epoch wrap PASS");
     std::puts("window special cases: 24576 exact lines PASS");
     std::puts("dim cache: 2048 lines with CGRAM/brightness/carrier changes PASS");

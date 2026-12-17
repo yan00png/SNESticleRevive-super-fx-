@@ -38,6 +38,12 @@
 #ifndef SNPPU_BG_CACHE_MODE2_NORMAL
 #define SNPPU_BG_CACHE_MODE2_NORMAL 1
 #endif
+#ifndef SNPPU_BG_CACHE_MODE0
+#define SNPPU_BG_CACHE_MODE0 1
+#endif
+#ifndef SNPPU_BG_CACHE_MODE3
+#define SNPPU_BG_CACHE_MODE3 1
+#endif
 #ifndef SNPPU_BG_CACHE_MODE1
 #define SNPPU_BG_CACHE_MODE1 1
 #endif
@@ -186,10 +192,14 @@ extern Uint32 g_DbgVRAMIdenticalBlocks;
 extern Uint32 g_DbgCGRAMWrites;
 extern Uint32 g_DbgCGRAMCommits;
 extern Uint32 g_DbgCGRAMUnchanged;
+extern Uint32 g_DbgCGRAMBackdropDirect, g_DbgCGRAMBackdropRedirect;
+extern Uint32 g_DbgCGRAMBackdropRepairs;
+extern Uint32 g_DbgCGRAMBackdropLastHV, g_DbgCGRAMBackdropLastAddr;
 extern Uint32 g_DbgVideoRenderedFrames;
 extern Uint32 g_DbgVideoSkippedFrames;
 extern Uint32 g_DbgHostRefreshHz;
 extern Uint32 g_DbgFrameReportCycles;
+extern Uint32 g_DbgFrameCoreCycles;
 extern Uint32 g_DbgSessionId;
 extern Uint32 g_DbgObjEnabledLines;
 extern Uint32 g_DbgObjOamRefs;
@@ -228,6 +238,8 @@ extern Uint32 g_DbgDMACGRAMBytes;
 extern Uint32 g_DbgDMAOtherBytes;
 extern Uint32 g_DbgDMAWraps;
 extern Uint32 g_DbgDMAMaxBytes;
+extern Uint32 g_DbgDMALargeCGRAMStarts;
+extern Uint32 g_DbgDMAFixedTrapBytes;
 extern Uint32 g_DbgDMAModes[8];
 extern Uint32 g_DbgHDMAScrollBytes;
 extern Uint32 g_DbgHDMACGRAMBytes;
@@ -255,6 +267,7 @@ extern Uint32 g_DbgBGChrCacheMisses;
 extern Uint32 g_DbgBGChrCacheBypasses;
 extern Uint32 g_DbgBGChrCacheInvalidations;
 extern Uint32 g_DbgBGLineCacheHits;
+extern Uint32 g_DbgBGLineEarlyHits;
 extern Uint32 g_DbgOptMapHits, g_DbgOptMapBypass;
 extern Uint32 g_DbgMode2Cache[2][4]; // normal/OPT: hit, store, adaptive skip, unsupported
 extern Uint32 g_DbgBGLineCacheMisses;

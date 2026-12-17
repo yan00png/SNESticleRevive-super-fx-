@@ -13,8 +13,8 @@ static void CheckFetchCoverage()
 {
 	/* Enumerate actual tilemap/CHR addresses independently of the page-stamp
 	   implementation, including the +17 normal 16x16 quadrant and VRAM wrap. */
-	for (Uint32 mode : { 1u, 5u })
-		for (Uint32 depth : { 2u, 4u })
+	for (Uint32 mode : { 0u, 1u, 3u, 5u })
+		for (Uint32 depth : { 2u, 4u, 8u })
 			for (Uint32 size : { 0u, 1u })
 				for (Uint32 base : { 0u, 0x1000u, 0x7000u })
 				{
@@ -98,7 +98,7 @@ static void CheckFineBGLineDependencies()
 static void CheckFastStampEquivalence()
 {
 	Uint32 rng = 0x12345678u;
-	for (Uint32 mode : { 1u, 5u })
+	for (Uint32 mode : { 0u, 1u, 3u, 5u })
 		for (Uint32 depth : { 2u, 4u, 8u })
 			for (Uint32 size : { 0u, 1u })
 				for (Uint32 base : { 0u, 0x1000u, 0x7000u, 0x7FE0u, 0x7FFFu })
@@ -197,6 +197,79 @@ static void CheckRegionMemo()
     std::printf("Region memo: %u exact comparisons, %u writes outside region\n",cases,outside);
 }
 
+static void CheckEarlyMemo()
+{
+    SnesPPUVramStampT stamp;
+    SnesBGInfoT info={}; info.uBitDepth=4; info.uScrAddr=0x5000;
+    SnesRenderTileT tiles[33]={};
+    const Uint32 cfg=1u, state=0x000010u;
+    Uint32 value=0xdeadbeefu;
+    Check(!stamp.TryBGLineGeneration(0,state,cfg,1,&info,33,value),
+          "early probe rejects empty memo");
+    const Uint32 expected=stamp.GetBGLineGeneration(0,state,cfg,1,&info,tiles,33);
+    Check(stamp.TryBGLineGeneration(0,state|(7u<<16)|(7u<<24),cfg,1,&info,33,value) && value==expected,
+          "early probe accepts exact fine scroll dependency");
+    Check(!stamp.TryBGLineGeneration(0,state+1,cfg,1,&info,33,value), "early probe rejects map movement");
+    Check(!stamp.TryBGLineGeneration(0,state,cfg|0x80,1,&info,33,value), "early probe rejects config changes");
+    Check(!stamp.TryBGLineGeneration(0,state,cfg,1,&info,32,value), "early probe rejects tile count");
+    stamp.Invalidate(0x7000,1);
+    Check(stamp.TryBGLineGeneration(0,state,cfg,1,&info,33,value) && value==expected,
+          "early probe accepts outside-region write");
+    stamp.Invalidate(0x5000,1);
+    Check(!stamp.TryBGLineGeneration(0,state,cfg,1,&info,33,value),
+          "early probe must re-fetch after tilemap write");
+    tiles[0].uTile=1;
+    stamp.GetBGLineGeneration(0,state,cfg,1,&info,tiles,33);
+    stamp.Invalidate(16,1);
+    Check(!stamp.TryBGLineGeneration(0,state,cfg,1,&info,33,value),
+          "early probe must re-fetch after CHR write");
+    stamp.GetBGLineGeneration(0,state,cfg,1,&info,tiles,33);
+    stamp.uEpoch=0xffffffffu;
+    stamp.Invalidate(0x7000,1);
+    Check(!stamp.TryBGLineGeneration(0,state,cfg,1,&info,33,value),
+          "early probe rejects epoch wrap");
+    puts("Early row memo: empty/key/count/region/epoch guards PASS");
+}
+
+/* The nominal CHR area of an 8bpp BG covers all VRAM, but a decoded
+   line depends on just the tiles that its map actually references. */
+static void CheckReferencedPages()
+{
+    unsigned checks=0;
+    for (Uint32 mode : {0u,1u,3u})
+    for (Uint32 depth : {2u,4u,8u})
+    for (Uint32 large : {0u,1u})
+    {
+        if (depth==8 && mode!=3) continue;
+        SnesPPUVramStampT stamp;
+        SnesBGInfoT info={}; info.uBitDepth=depth; info.uScrAddr=0x5000;
+        info.uScrSize=3; info.uChrAddr=0x7000; info.uChrSize=large;
+        SnesRenderTileT tiles[33]={};
+        // Ensure the high tile number and +17 path wrap to physical VRAM,
+        // and a 33-cell row crosses both screen pages.
+        for (unsigned i=0;i<33;++i)
+            tiles[i].uTile=(i&1)?0:(large?1040:1023);
+        const Uint32 cfg=mode | (large<<7), state=0x1fu;
+        Uint32 old=stamp.GetBGLineGeneration(0,state,cfg,mode,&info,tiles,33);
+        Uint32 observed=0;
+        stamp.Invalidate(0x4000,1); // nominal range can include this page
+        Check(stamp.TryBGLineGeneration(0,state,cfg,mode,&info,33,observed) &&
+              observed==old,"unused physical page keeps exact row memo");
+        stamp.Invalidate(0x5400,1); // second actual tilemap screen
+        Check(!stamp.TryBGLineGeneration(0,state,cfg,mode,&info,33,observed),
+              "second screen page rejects pre-map proof");
+        old=stamp.GetBGLineGeneration(0,state,cfg,mode,&info,tiles,33);
+        const Uint32 address=(info.uChrAddr + (Uint32)tiles[1].uTile*depth*4)&0x7fffu;
+        stamp.Invalidate(address,1);
+        Check(!stamp.TryBGLineGeneration(0,state,cfg,mode,&info,33,observed),
+              "wrapped referenced CHR page rejects memo");
+        Check(stamp.GetBGLineGeneration(0,state,cfg,mode,&info,tiles,33)>old,
+              "wrapped CHR mutation advances exact stamp");
+        checks+=4;
+    }
+    std::printf("Referenced page memo: %u exact guards (Mode 0/1/3, 2/4/8bpp, large and wrapped tiles)\n",checks);
+}
+
 static void CheckBulkInvalidation()
 {
     SnesPPUVramStampT actual, expected;
@@ -254,6 +327,8 @@ int main()
 	info.uChrAddr = 0x6000;
 	Check(stamps.GetBGGeneration(0, 5, &info) == 1, "changed dependency region is re-evaluated");
 	CheckBulkInvalidation();
+    CheckEarlyMemo();
+    CheckReferencedPages();
 	CheckFetchCoverage();
 	CheckFineBGLineDependencies();
 	CheckFastStampEquivalence();

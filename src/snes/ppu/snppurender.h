@@ -230,6 +230,8 @@ private:
 
 	// derived state
 	SnesRenderObjT	m_Objs[SNESPPU_OBJ_NUM];
+	// Transient, same lifetime as this renderer; never aliases GS scratchpad.
+	SnesRenderObj8T m_ObjScratch[SNPPU_MAXOBJCHR] _ALIGN(16);
 
 	// render target
 	CRenderSurface	*m_pTarget;
@@ -255,6 +257,9 @@ private:
 	Uint32 FetchOffset(SnesBGInfoT *pBGInfo, Uint16 *pOffset, Int32 iLine, Uint32 &uOldVramAddr, Bool bVOffset);
 
 	void RenderLine8Planar(Int32 iLine, SnesRender8pInfoT *pRenderInfo);
+	void FetchLineBackgrounds(Int32 iLine, SnesRender8pInfoT *pRenderInfo,
+	    SnesBGInfoT *BGInfo, const SnesPPURegsT *pRegs, Uint8 uBGMode,
+	    Uint8 uFetchLayers, SNMaskT **composePlanes);
 	void RenderLine8(Int32 iLine,  SnesRender8pInfoT *pRenderInfo);
 	void RenderLine8Mode7(Int32 iLine,  SnesRender8pInfoT *pRenderInfo);
 
@@ -274,7 +279,7 @@ public:
 	void UpdateCGRAM(Uint32 uAddr, Uint16 uData);
 	void InvalidateHiresPalette();
 	Uint16 GetInternalOAMAddress(Uint32 uLine, Uint32 uHClock);
-	Uint8 GetInternalCGRAMAddress(Uint32 uLine, Uint32 uHClock);
+	Uint16 GetInternalCGRAMAddress(Uint32 uLine, Uint32 uHClock);
 };
 
 void SnesPPUInvalidateOutputCache();

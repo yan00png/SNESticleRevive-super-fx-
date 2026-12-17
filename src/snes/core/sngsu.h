@@ -30,12 +30,34 @@
 #ifndef _SNGSU_H
 #define _SNGSU_H
 #define SNGSU_LAZY_ZS 1
+#define SNGSU_BOUND_CODE 1
+#ifndef SNGSU_REGISTER_SPAN
+#define SNGSU_REGISTER_SPAN 0
+#endif
 #ifndef SNGSU_CACHED_BLOCKS
 #define SNGSU_CACHED_BLOCKS 1
 #endif
 
 #include "types.h"
 #include "sndbglog.h"
+
+#ifndef SNGSU_JIT
+#define SNGSU_JIT 0
+#endif
+#ifndef SNGSU_JIT_FORCE
+#define SNGSU_JIT_FORCE 0
+#endif
+#ifndef SNGSU_JIT_TEST
+#define SNGSU_JIT_TEST 0
+#endif
+#if SNGSU_JIT_FORCE && !SNGSU_JIT_TEST
+#error SNGSU_JIT_FORCE is only for host tests
+#endif
+#if SNGSU_JIT && !SNDBG_DEEP && ((CODE_PLATFORM == CODE_PS2 && defined(__mips__)) || SNGSU_JIT_TEST)
+#define SNGSU_JIT_ACTIVE 1
+#else
+#define SNGSU_JIT_ACTIVE 0
+#endif
 
 #if SNDBG_LOG
 struct SNGSUDiagT
@@ -139,12 +161,13 @@ public:
             // next instruction can begin. No event advances during debt.
             const Int32 budget = m_nCycleBudget + clocks;
             if (budget <= 0) m_nCycleBudget = budget;
-            else if (!m_bGo && !(m_RomDelay | m_RamDelay)) {
+            else if (m_bGo) RunActiveBudget(budget);
+            else if (!(m_RomDelay | m_RamDelay)) {
                 // Idle, with no pending bus event: exactly the same accounting
                 // as AdvanceClocks(budget), without an out-of-line call.
                 m_LastStepClocks += budget;
                 m_nCycleBudget = 0;
-            } else RunCycles(clocks);
+            } else RunIdleBudget(budget);
         }
     }
 
@@ -218,6 +241,30 @@ public:
     Uint32 ExactStoreRuns() const { return m_ExactStoreRuns; }
     Uint32 PlotBlockInstructions() const { return m_PlotBlockInstructions; }
     Uint32 PlotBlockRuns() const { return m_PlotBlockRuns; }
+    Uint32 JitRuns() const { return m_JitRuns; }
+    Uint32 JitRetired() const { return m_JitRetired; }
+    Uint32 JitCompiles() const { return m_JitCompiles; }
+    Uint32 JitMisses() const { return m_JitMisses; }
+    Uint32 JitRejected() const { return m_JitRejected; }
+    Uint32 JitWords() const { return m_JitWords; }
+    Uint32 JitProbes() const { return m_JitProbes; }
+    Uint32 JitHotHits() const { return m_JitHotHits; }
+    Uint32 JitColdProbes() const { return m_JitColdProbes; }
+    Uint32 JitThrottled() const { return m_JitThrottled; }
+    Uint32 JitRepeatRuns() const { return m_JitRepeatRuns; }
+    Uint32 JitRepeatOps() const { return m_JitRepeatOps; }
+    Uint32 JitRamRuns() const { return m_JitRamRuns; }
+    Uint32 JitPendingRuns() const { return m_JitPendingRuns; }
+    Uint32 JitPlotRuns() const { return m_JitPlotRuns; }
+    Uint32 JitPlotRefused() const { return m_JitPlotRefused; }
+    Uint32 JitValidatedHits() const { return m_JitValidatedHits; }
+    Uint32 JitSamples() const { return m_JitSamples; }
+    Uint32 JitHitSamples() const { return m_JitHitSamples; }
+    Uint32 JitCompileTicks() const { return m_JitCompileTicks; }
+    Uint64 JitSampleTicks() const { return m_JitSampleTicks; }
+    Uint64 JitHitTicks() const { return m_JitHitTicks; }
+    Uint32 RegisterSpanInstructions() const { return m_RegisterSpanInstructions; }
+    Uint32 RegisterSpanRuns() const { return m_RegisterSpanRuns; }
     Uint32 FusedInstructions() const { return m_FusedInstructions; }
     Uint32 FusedSlowFetches() const { return m_FusedSlowFetches; }
     Uint32 OutsideFetches() const { return m_OutsideFetches; }
@@ -311,12 +358,12 @@ private:
                                // bit4 obj-mode
     // O silicio possui dois buffers de uma linha de 8 pixels. O primario
     // recebe PLOT e o secundario guarda o bloco anterior ate chegar a RAM.
-    Uint8  m_PixColor[2][8];
+    alignas(8) Uint8 m_PixColor[2][8]; // both rows support one aligned 64-bit load
     Uint8  m_PixFlags[2];
     Uint16 m_PixOffset[2];     // (Y << 5) + (X >> 3); FFFFh = vazio
 
     // cache de codigo (512 bytes) em $3100-$32FF
-    Uint8  m_Cache[512];
+    alignas(16) Uint8 m_Cache[512];
     Uint32 m_CacheValid;       // uma flag por linha de 16 bytes
 
     // memoria do cartucho (nao e' nossa)
@@ -330,6 +377,7 @@ private:
     // address masks retain LoROM/HiROM and tiny power-of-two mirrors.
     struct FastRomBank { const Uint8 *base; Uint32 mask; };
     FastRomBank m_FastRomBank[96];
+    FastRomBank m_CodeFast; // current PBR binding, not part of guest state
 #if SNGSU_CACHED_BLOCKS
     // Host-only cached trace metadata; byte key is checked on every use.
     struct CachedTrace {
@@ -349,6 +397,12 @@ private:
     Uint32 m_ExactStoreInstructions, m_ExactStoreRuns;
     Uint32 m_PlotBlockInstructions, m_PlotBlockRuns;
     Uint32 m_FusedInstructions, m_FusedSlowFetches;
+    Uint32 m_RegisterSpanInstructions, m_RegisterSpanRuns;
+    Uint32 m_JitRuns, m_JitRetired, m_JitCompiles, m_JitMisses, m_JitRejected, m_JitWords;
+    Uint32 m_JitProbes, m_JitSamples, m_JitHitSamples, m_JitCompileTicks;
+    Uint32 m_JitHotHits,m_JitColdProbes,m_JitThrottled,m_JitRepeatRuns,m_JitRepeatOps;
+    Uint32 m_JitRamRuns,m_JitPendingRuns,m_JitPlotRuns,m_JitPlotRefused,m_JitValidatedHits;
+    Uint64 m_JitSampleTicks, m_JitHitTicks;
     Uint32 m_OutsideFetches, m_LineFills;
 #if SNDBG_DEEP
     SNGSUProfile m_Profile;
@@ -362,10 +416,10 @@ private:
 
     Uint32 RomOffset(Uint8 uBank, Uint16 uAddr) const;  // GSU addr -> offset linear
     Uint8  RawCodeRead(Uint16 uAddr) const;             // sem passar pelo code-cache
-    template <bool fused = false> Uint8 CodeRead(Uint16 uAddr, Int32 &nFetchClocks);  // le opcode/cache e informa custo
+    template <bool fused = false> Uint8 CodeRead(Uint16 uAddr, Int32 &nFetchClocks, Int32 cacheClocks);  // le opcode/cache e informa custo
     Uint8  CodeReadSlow(Uint16 pc, Uint16 offset, Int32 &nFetchClocks);
-    Uint16 PipeWord();                                  // two cached operand bytes
-    Uint8  Pipe();                                       // consome byte do pipeline
+    Uint16 PipeWord(Int32 cacheClocks);                                  // two cached operand bytes
+    Uint8  Pipe(Int32 cacheClocks);                                       // consome byte do pipeline
     void   AdvanceClocks(Int32 nClocks);                // conclui eventos temporizados
     void   AdvancePendingClocks(Int32 nClocks);
     void   AdvanceFetchEvents(Int32 nClocks);
@@ -380,10 +434,12 @@ private:
     }
     Uint8  RomReadByte(Uint8 uBank, Uint16 uAddr) const; // ROMBR: somente bancos Game Pak ROM
     Bool IsProgramRamBank() const { return m_VCR == 0x01 ? (m_PBR >= 0x60 && m_PBR <= 0x7D) : (m_PBR == 0x70 || m_PBR == 0x71); }
+    void   BindProgramBank();
     Uint8  ProgramReadByte(Uint16 uAddr) const;          // PBR: ROM ou RAM conforme revisao do chip
     Uint8  RamReadByte(Uint32 uAddr) const;
     void   RamWriteByte(Uint32 uAddr, Uint8 v);
     Uint32 RamLinear(Uint16 uAddr) const;     // RAMBR:addr -> offset linear
+    template<bool Byte> Uint16 RamLoadTimed(Uint16 addr, Int32 latency);
     Uint16 RamReadWordReady(Uint16 uAddr);   // caller drained write buffer
     Uint16 RamReadWord(Uint16 uAddr);        // com swap em endereco impar; drena writes pendentes
     void   RamWriteWord(Uint16 uAddr, Uint16 v);
@@ -407,16 +463,33 @@ private:
     void   ColorWrite(Uint8 src);             // pipeline COLOR/GETC (POR.2/.3)
 
     Int32  RunActiveCycles(Int32 remaining);
-    Int32  TryCachedBlocks(Int32 remaining);
+    void RunIdleBudget(Int32 remaining);
+    void RunActiveBudget(Int32 budget)
+    {
+        const Int32 remaining = RunActiveCycles(budget);
+        if (remaining > 0 && !m_bGo) RunIdleBudget(remaining);
+        else m_nCycleBudget = remaining;
+    }
+    Int32  RunRegisterSpan(Int32 remaining);
+#if SNGSU_JIT_ACTIVE
+    Int32 RunNativeBlock(Int32 remaining, Uint32 &retired);
+    Int32 TryNativeBlock(Int32 remaining, Uint32 &retired, bool allowCold);
+    Int32 FindNativeBlock(Int32 remaining, Uint32 &retired);
+    Int32 ExecuteNativeBlock(const void *entry,Int32 remaining,Uint32 &retired);
+#endif
+    Int32  TryCachedBlocks(Int32 remaining, Uint16 distance, Uint32 clock, Uint8 op);
     Int32  RunCachedLoop(Int32 remaining);
-    Int32  RunExactCachedKernel(Int32 remaining);
+    Int32  RunExactCachedKernel(Int32 remaining, Uint32 off, Uint32 distance, Uint32 clock);
     Int32  RunRepeatedStoreKernel(Int32 remaining, Uint32 clock, Uint8 reg, Bool slotFirst);
     Int32  RunExactStoreKernel(Int32 remaining, Uint32 anchor, Uint32 clock);
     Int32  RunExactPlotKernel(Int32 remaining, Uint32 clock, Bool slotFirst);
     Int32  RunCachedWideLoop(Int32 remaining);
     Int32  RunCachedStoreLoop(Int32 remaining, const Uint8 *code, Uint32 width, Uint32 clock);
-    Bool   TryPairFetch(Int32 &remaining, Uint16 pc);
-    Bool   Step(Int32 &remaining);           // executes one or more clock-bounded opcodes; false only on STOP
+    Bool   CanPairFetch(Int32 remaining, Uint32 retired, Int32 firstClocks) const;
+#if SNDBG_LOG
+    void ReportWatchdog();
+#endif
+    Bool   Step(Int32 &remaining, Uint32 &retired, Uint32 &fused, Int32 cacheClocks);           // executes one or more clock-bounded opcodes; false only on STOP
 };
 
 #endif

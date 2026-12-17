@@ -9,6 +9,7 @@
 #include <kernel.h>
 #include <rfauds2/rfauds2.h>
 #include "audio.h"
+#include "audrate.h"
 
 #define CAPACITY 4096u
 #define STREAM 262144u
@@ -18,7 +19,7 @@ static unsigned int read_pos, write_pos, queued, played_frames, expected_frames;
 static unsigned int request_frames, accepted, delay, consume_rate = 173;
 static unsigned int sync_controls, sync_queries, async_submits, async_queries;
 static unsigned int zero_accepts, partial_accepts, yield_count, underruns;
-static int pending, completed, running, cached_valid;
+static int pending, completed, running, paused, cached_valid;
 static int fail_poll, errors;
 static rfauds2_stats cache;
 static pthread_mutex_t audio_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -57,6 +58,7 @@ static void snapshot(void)
     cache.capacity_frames = CAPACITY;
     cache.queued_frames = queued;
     cache.started = running;
+    cache.paused = paused;
     cache.underruns = underruns;
     cached_valid = 1;
 }
@@ -76,7 +78,7 @@ static void consume(unsigned int frames)
 static void advance(void)
 {
     unsigned int i;
-    if (running) consume(consume_rate);
+    if (running && !paused) consume(consume_rate);
     if (!pending || completed) return;
     if (delay && --delay) return;
     if (pending == 1) {
@@ -118,11 +120,14 @@ int rfauds2_start(void)
 {
     control();
     running = 1;
+    paused = 0;
     consume(1024); /* two primed SPU2 halves, in the same channel order */
     snapshot();
     return 0;
 }
-int rfauds2_stop(void) { control(); running = 0; snapshot(); return 0; }
+int rfauds2_stop(void) { control(); running = paused = 0; snapshot(); return 0; }
+int rfauds2_pause(void) { assert(running && !paused); control(); paused = 1; snapshot(); return 0; }
+int rfauds2_resume(void) { assert(running && paused); control(); paused = 0; snapshot(); return 0; }
 int rfauds2_reset_stats(void) { control(); underruns = 0; snapshot(); return 0; }
 int rfauds2_flush(void)
 {
@@ -182,7 +187,7 @@ int rfauds2_get_stats(rfauds2_stats *stats)
     ++sync_queries; (void)stats; assert(!"synchronous occupancy query"); return -1;
 }
 
-static void enqueue(unsigned int frames, int wait)
+static void enqueue_impl(unsigned int frames, int wait, int async)
 {
     short left[4000], right[4000];
     unsigned int i, origin = expected_frames;
@@ -194,11 +199,13 @@ static void enqueue(unsigned int frames, int wait)
         expected[(origin+i)*2+1] = right[i];
     }
     expected_frames += frames;
-    Aud_Enqueue(left, right, frames, wait);
+    if (async) Aud_EnqueueAsync(left, right, frames);
+    else Aud_Enqueue(left, right, frames, wait);
     /* AudMixBuffer immediately reuses its output: the adapter must own it. */
     memset(left, 0x55, sizeof(left));
     memset(right, 0xaa, sizeof(right));
 }
+static void enqueue(unsigned int frames, int wait) { enqueue_impl(frames, wait, 0); }
 static void drain(void)
 {
     AudOutputStatsT stats;
@@ -299,6 +306,51 @@ int main(void)
     for (i = 0; i < 12; ++i) { advance(); Aud_Service(); }
     assert(running);
     drain();
+    // Real starvation followed by new asynchronous gameplay PCM.
+    // Do not flush or duplicate anything: pause consumption until enough
+    // PCM is queued, then play in exact FIFO order. Mock underrun is injected
+    // explicitly (it represents the IOP's actual hardware counter).
+    Aud_Clearbuff(); reset_oracle();
+    enqueue_impl(4000, 0, 1);
+    for (i = 0; i < 40; ++i) { advance(); Aud_Service(); }
+    assert(running && !queued);
+    ++underruns;
+    for (i = 0; i < 8; ++i) { advance(); Aud_Service(); }
+    assert(paused && Aud_GetOutputStats(&stats) && stats.rebuffer_count == 1 && stats.rebuffering);
+    enqueue_impl(798, 0, 1);
+    for (i = 0; i < 8; ++i) { advance(); Aud_Service(); }
+    assert(paused && queued == 798);
+    enqueue_impl(2394, 0, 1);
+    for (i = 0; i < 12; ++i) { advance(); Aud_Service(); }
+    assert(paused && queued == 3192);
+    enqueue_impl(512, 0, 1);
+    for (i = 0; i < 12; ++i) { advance(); Aud_Service(); }
+    assert(!paused && Aud_GetOutputStats(&stats) && stats.rebuffer_count == 1 && !stats.rebuffering);
+    drain();
+    // A blocking caller must be able to drain even a short recovery packet.
+    ++underruns;
+    for (i = 0; i < 8; ++i) { advance(); Aud_Service(); }
+    assert(paused);
+    enqueue(37, 1);
+    assert(!paused);
+    drain();
+    Aud_Clearbuff();
+    assert(Aud_GetOutputStats(&stats) && !stats.rebuffer_count && !stats.rebuffering);
+    /* Half-speed playback expands only asynchronous gameplay PCM.
+       Constant opposite stereo channels make the transport oracle exact. */
+    Aud_Clearbuff(); reset_oracle();
+    short left[2048], right[2048];
+    for (i=0;i<2048;i++) { left[i]=123; right[i]=-456; }
+    Aud_SetGameRate(AUD_RATE_MIN);
+    for (i=0;i<4095;i++) { expected[i*2]=123; expected[i*2+1]=-456; }
+    expected_frames=4095;
+    Aud_EnqueueAsync(left,right,2048);
+    drain();
+    assert(Aud_GetOutputStats(&stats) && stats.game_rate_q15==AUD_RATE_MIN &&
+           stats.game_input_frames==2048 && stats.game_output_frames==4095);
+    Aud_Clearbuff();
+    assert(Aud_GetOutputStats(&stats) && stats.game_rate_q15==AUD_RATE_ONE &&
+           !stats.game_input_frames && !stats.game_output_frames);
     /* Main producer and I/O helper race at the public boundary. All mock
        protocol progress is inside that boundary during this stress phase. */
     Aud_Clearbuff(); reset_oracle();

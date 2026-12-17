@@ -7,6 +7,8 @@
 #ifndef _SNSTATE_H
 #define _SNSTATE_H
 
+#include <stddef.h>
+
 struct SNStateCPUT
 {
 	SNCpuRegsT	Regs;
@@ -76,7 +78,23 @@ struct SnesStateT
 	Uint8			Ram[SNES_RAMSIZE];
 	Uint8			SpcRam[SNSPC_RAM_SIZE];
 	Uint8			SRam[SNES_SRAMSIZE];
+    SNSpcPortStateT APUPorts;
 };
+
+static constexpr size_t SNStateLegacyBytes = offsetof(SnesStateT, APUPorts);
+
+/* DSP-4 carts have at most a small battery SRAM. Reserve the last 8 KiB
+   of the legacy 256 KiB SRAM snapshot for a versioned chip-only blob.
+   This is NOT copied into live/battery SRAM. Other cartridges retain
+   their entire original payload, layout and bytes. */
+static constexpr size_t SNStateDSP4StorageBytes = 8192;
+static constexpr size_t SNStateDSP4Offset = SNES_SRAMSIZE - SNStateDSP4StorageBytes;
+static_assert(SNDSP4::StateBytes <= SNStateDSP4StorageBytes, "DSP4 state slot too small");
+
+static constexpr size_t SNStateDSP3Offset = SNES_SRAMSIZE - 4096;
+static_assert(SNDSP3::StateBytes <= 4096, "DSP3 state slot too small");
+
+static constexpr size_t SNStateMSU1Offset = SNES_SRAMSIZE - 65536;
 
 void SNStateCompare(SnesStateT *pStateA, SnesStateT *pStateB);
 

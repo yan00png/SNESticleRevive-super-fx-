@@ -1,41 +1,29 @@
-/*
- * Copyright (c) 1997-2004-2022 Icer Addis
- * Re-Worked By ReyFxck, Claude Aí, ChatGPT
- * Implements the temporary DSP-4 bus placeholder for the SNES core.
+/* GPL-3.0-or-later. SNESticle Revive DSP-4 bus adapter.
+ * HLE implementation: StackBlender LLC, see dsp4/Dsp4.cpp and NOTICE.
+ * No original ROM or firmware is included or loaded.
  */
-
-/*
- * The previous DSP-4 HLE was removed from the current source tree.
- *
- * Keep a minimal ISNDSP implementation so cartridge detection and the real
- * DSP-4 address map can remain wired while a GPLv3-compatible NEC DSP core is
- * integrated. This placeholder does not emulate DSP-4 commands.
- */
-
-#include "types.h"
 #include "sndsp4.h"
 
-SNDSP4::SNDSP4()
-{
-    Reset();
-}
+void SNDSP4::Reset() { chip.reset(); }
+void SNDSP4::WriteData(Uint32, Uint8 data) { chip.writeData(data); }
+Uint8 SNDSP4::ReadData(Uint32) { return chip.readData(); }
+Uint8 SNDSP4::ReadStatus(Uint32) { return chip.readStatus(); }
 
-void SNDSP4::Reset()
+#if defined(SNDBG_LOG) && SNDBG_LOG
+#include "sndbglog.h"
+void SNDSP4::ReportDebug()
 {
+    const auto d = chip.takeDebugCounters();
+    DLog("[snes-dsp4-protocol] cmd00/01/03/06/07/08/09/0A/0B/11/14=%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u unknown=%u read-while-input=%u write-while-output=%u",
+        (unsigned)d.commands[0], (unsigned)d.commands[1], (unsigned)d.commands[3],
+        (unsigned)d.commands[6], (unsigned)d.commands[7], (unsigned)d.commands[8],
+        (unsigned)d.commands[9], (unsigned)d.commands[10], (unsigned)d.commands[11],
+        (unsigned)d.commands[17], (unsigned)d.commands[20], (unsigned)d.unknown,
+        (unsigned)d.readWhileInput, (unsigned)d.writeWhileOutput);
+    DLog("[snes-dsp4-sprites] vehicle-clip-raised=%u mask-candidates=%u budget-rejected=%u hidden-by-clip=%u extra-hidden=%u extra-mask=%u oam-overflow=%u vehicle-lift=%u vehicle-entries/budget-hidden/clip-hidden=%u/%u/%u",
+        (unsigned)d.vehicleClipRaised, (unsigned)d.spriteMaskCandidates,
+        (unsigned)d.spriteBudgetRejected, (unsigned)d.spriteHiddenByClip,
+        (unsigned)d.vehicleExtraHidden, (unsigned)d.vehicleExtraMask, (unsigned)d.oamOverflow, (unsigned)d.vehicleLift,
+        (unsigned)d.vehicleEntries, (unsigned)d.vehicleBudgetRejected, (unsigned)d.vehicleHidden);
 }
-
-void SNDSP4::WriteData(Uint32 /*uAddr*/, Uint8 /*uData*/)
-{
-}
-
-Uint8 SNDSP4::ReadData(Uint32 /*uAddr*/)
-{
-    /* Open/idle data until the replacement NEC DSP backend is connected. */
-    return 0xFF;
-}
-
-Uint8 SNDSP4::ReadStatus(Uint32 /*uAddr*/)
-{
-    /* Keep RQM ready so unsupported DSP-4 traffic cannot deadlock the SNES. */
-    return 0x80;
-}
+#endif

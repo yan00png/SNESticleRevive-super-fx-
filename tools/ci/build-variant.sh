@@ -2,11 +2,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 case "${1:-}" in
-    release) diagnostics=0; target_profile=1; filename=SNESticle.elf ;;
+    release) diagnostics=0; target_profile=${CI_TARGET_PROFILE:-0}; filename=SNESticle.elf ;;
     diag1) diagnostics=1; target_profile=0; filename=SNESticle-diag1.elf ;;
     diag2) diagnostics=2; target_profile=0; filename=SNESticle-diag2.elf ;;
     *) echo 'usage: build-variant.sh release|diag1|diag2' >&2; exit 2 ;;
 esac
+if [[ "$target_profile" != 0 && "$target_profile" != 1 ]]; then
+    echo 'CI_TARGET_PROFILE must be 0 or 1' >&2; exit 2
+fi
 : "${PS2_PACKER_SRC_DIR:?PS2_PACKER_SRC_DIR is required}"
 if [[ "$diagnostics" == 0 ]]; then
     : "${CI_PYTHON_ENV:?CI_PYTHON_ENV is required for release verification}"
@@ -20,12 +23,19 @@ if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 if [[ -z "${CI_BUILD_JOBS:-}" ]] && (( jobs > 4 )); then jobs=4; fi
-echo "[ci] variant=$1 jobs=$jobs CPUs=$(nproc) launcher=${COMPILER_LAUNCHER:-none}"
+echo "[ci] variant=$1 diagnostics=$diagnostics target_profile=$target_profile jobs=$jobs CPUs=$(nproc) launcher=${COMPILER_LAUNCHER:-none}"
 start=$SECONDS
+# Native PCSX2 A/B (Star Fox, frames 240–1560, 1440 matching source
+# frames): the JIT increased GSU ticks by 11.33% and core ticks by 5.03%.
+# Keep all default variants on the interpreter; JIT remains an opt-in experiment.
+jit_default=0
+vu0_shadow=0
+if [[ "$diagnostics" == 2 ]]; then vu0_shadow=${CI_VU0_SHADOW:-0}; fi
 make OBJ_DIR="$build_dir" AUTO_INSTALL=no COLOR=0 build-begin
 make -j"$jobs" --output-sync=target OBJ_DIR="$build_dir" AUTO_INSTALL=no COLOR=0 JOBS="$jobs" COMPILER_LAUNCHER="${COMPILER_LAUNCHER:-}" strip \
-    SNES_DIAGNOSTICS="$diagnostics" SNES_VU0_SHADOW=0 PS2_BOOT_RECOVERY=0 \
-    SNES_TARGET_PROFILE="$target_profile" PROFILE=0 PACK=0
+    SNES_DIAGNOSTICS="$diagnostics" SNES_VU0_SHADOW="$vu0_shadow" PS2_BOOT_RECOVERY=0 \
+    SNES_TARGET_PROFILE="$target_profile" SNGSU_OPT_LEVEL="${CI_GSU_OPT_LEVEL:-2}" \
+    SNGSU_JIT="${CI_GSU_JIT:-$jit_default}" SNGSU_MMI_STORE="${CI_GSU_MMI_STORE:-0}" SNGSU_REGISTER_SPAN="${CI_GSU_REGISTER_SPAN:-0}" PROFILE=0 PACK=0
 
 echo "[ci] compile/link/strip: $((SECONDS-start))s"
 make OBJ_DIR="$build_dir" COLOR=0 JOBS="$jobs" build-summary

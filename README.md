@@ -93,9 +93,9 @@ Não é obrigatório, claro haha. 💚
 **SNES special chips (coprocessors):**
 - **DSP‑1 / DSP‑1B** — Pilotwings, Super Mario Kart, etc. (`sndsp1`) — clean‑room
 - **DSP‑2** — Dungeon Master (`sndsp2`) — clean‑room
-- **DSP‑4** — Top Gear 3000 (`sndsp4`) — the previous ZSNES-derived HLE has
-  been removed. The current tree keeps a small project-owned placeholder while
-  a GPLv3-compatible NEC DSP implementation is prepared.
+- **DSP‑4** — Top Gear 3000 (`sndsp4`) — self-contained HLE, adapted
+  from GPLv3-or-later StackBlender/snes-dsp4; no external firmware required
+  (see [DSP-4 validation and limitations](docs/DSP4_LLE.md)).
 - **CX4** — Mega Man X2 / X3 (`sncx4`)
 - **OBC1** — Metal Combat (`snobc1`)
 - **S‑DD1** — Star Ocean, Street Fighter Alpha 2 (`snsdd1`)
@@ -814,6 +814,7 @@ Produces `SNESticle.elf` (and a packed ELF / ISO for the `iso` target).
 | `JOBS=N` | Number of parallel compile workers (also honored by `make iso`). |
 | `VERBOSE=1` | Show the **full** warning/error text (no truncation). |
 | `PROFILE=1` | Compile the on‑screen profiler in — press **R3** in‑game to capture one frame's per‑section timing. |
+| `SNES_TARGET_PROFILE=1` | Opt in to the target timing HUD without diagnostic logs (default: 0, requires `SNES_DIAGNOSTICS=0`). |
 | `SNES_DIAGNOSTICS=1` | Enable the universal rolling `snesdiag-v1` CPU/PPU/APU/DMA/chip report. |
 | `SNES_DIAGNOSTICS=2` | Enable sampled deep diagnostics (frame 1, every 120 frames, anomalies, or **R3** / **L2+R2**) without tracing every frame. See [SNES diagnostics](docs/SNES_DIAGNOSTICS.md). |
 | `SNES_OBJ_CACHE=0` | Disable the OBJ 4-bpp physical CHR cache for controlled A/B tests. |
@@ -848,8 +849,8 @@ Release notes are published directly on the [GitHub Releases](https://github.com
 
 - **Coprocessors**: added DSP‑1, DSP‑2, CX4, OBC1, S‑DD1 and S‑RTC, each
   written clean‑room and verified host‑side against public references.
-  The former ZSNES-derived DSP‑4 HLE has been removed; `sndsp4` is currently a
-  project-owned placeholder pending a new GPLv3-compatible NEC DSP core.
+  The former ZSNES-derived DSP‑4 HLE has been removed; `sndsp4` now has
+  a firmware-free HLE backend adapted from StackBlender/snes-dsp4.
 - **NES (MesenCE) integration**: MesenCE is the sole NES backend, with the
   PS2 bridge handling render, input, audio, SRAM and variable-size save states.
   The former InfoNES/K6502 backend and its separate `nes_snd_emu` dependency

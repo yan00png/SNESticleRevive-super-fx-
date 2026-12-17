@@ -1255,14 +1255,12 @@ static void _MainLoopStateDeleteSettings()
 
 static const Char *_MainLoopStateGetUnsupportedChip(Uint32 uFlags)
 {
-    /* SA-1 is serialized in SnesStateT; the remaining coprocessors below
+    /* SA-1, DSP-3/4 and SPC7110 are serialized in SnesStateT; the coprocessors below
        still need dedicated snapshots before their state UI can be enabled. */
     if (uFlags & SNROM_FLAG_SUPERFX) return "SuperFX";
     if (uFlags & SNROM_FLAG_GAMEBOY) return "Super Game Boy";
     if (uFlags & SNROM_FLAG_DSP1)    return "DSP-1";
     if (uFlags & SNROM_FLAG_DSP2)    return "DSP-2";
-    if (uFlags & SNROM_FLAG_DSP3)    return "DSP-3";
-    if (uFlags & SNROM_FLAG_DSP4)    return "DSP-4";
     if (uFlags & SNROM_FLAG_OBC1)    return "OBC1";
     if (uFlags & SNROM_FLAG_CX4)     return "CX4";
     if (uFlags & SNROM_FLAG_SDD1)    return "S-DD1";
@@ -1303,6 +1301,25 @@ static Bool _MainLoopStateCheckAvailability(Char *pReason, Int32 nReasonBytes)
         return FALSE;
     }
 
+    if (_pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_DSP4) &&
+        (Uint32)_pSnes->GetSRAMBytes() > SNStateDSP4Offset)
+    {
+        snprintf(pReason, nReasonBytes, "DSP-4 state cannot fit beside cartridge SRAM.");
+        return FALSE;
+    }
+
+    if (_pSystem == _pSnes && (_pSnesRom->m_Flags & SNROM_FLAG_DSP3) &&
+        (Uint32)_pSnes->GetSRAMBytes() > SNStateDSP3Offset)
+    {
+        snprintf(pReason, nReasonBytes, "DSP-3 state cannot fit beside cartridge SRAM.");
+        return FALSE;
+    }
+
+    if(_pSystem==_pSnes && _pSnes->HasMSU1() &&
+       (Uint32)_pSnes->GetSRAMBytes()>SNStateMSU1Offset){
+        snprintf(pReason,nReasonBytes,"MSU-1 state cannot fit beside cartridge SRAM.");
+        return FALSE;
+    }
     pChip = _pSystem == _pSnes
         ? _MainLoopStateGetUnsupportedChip(_pSnesRom->m_Flags)
         : NULL;
@@ -2050,6 +2067,10 @@ static Int32 _MainLoopStateReadHeader(
             return -1;
         nExpectedPayloadBytes = pHeader->Reserved[3];
     }
+    else if (pHeader->Reserved[3] == 0)
+        nExpectedPayloadBytes = (Uint32)SNStateLegacyBytes;
+    else if (pHeader->Reserved[3] != sizeof(SnesStateT))
+        return -1;
     bPayloadLayoutValid =
         (pHeader->Reserved[0] == MAINLOOP_STATE_PAYLOAD_RAW &&
          pHeader->nPayloadBytes == nExpectedPayloadBytes) ||
@@ -2112,6 +2133,17 @@ static Bool _MainLoopStateReadPayload(
             return FALSE;
         }
         pStateData = _pNes->GetSnapshotData();
+    }
+    else
+    {
+        // Old SNES banks omit the appended APUIO queue. Verify the CRC of
+        // their original byte count and zero the new extension before load.
+        nStateBytes = Header.Reserved[3] ? Header.Reserved[3] : (Uint32)SNStateLegacyBytes;
+        if (nStateBytes != SNStateLegacyBytes && nStateBytes != sizeof(SnesStateT)) {
+            fclose(pFile);
+            return FALSE;
+        }
+        memset(pStateData, 0, sizeof(SnesStateT));
     }
     if (Header.Reserved[0] == MAINLOOP_STATE_PAYLOAD_RAW)
     {
@@ -2674,11 +2706,9 @@ Bool _MainLoopSaveState()
                 ? uStoredCRC
                 : 0;
         Header.Reserved[2] = _MainLoopStateGetSystemId();
+        Header.Reserved[3] = nStateBytes;
         if (_pSystem == _pNes)
-        {
-            Header.Reserved[3] = nStateBytes;
             Header.Reserved[4] = MESENCE_STATE_FORMAT;
-        }
 
         ML_TRACE("State save path: %s", Path);
         if (_MainLoopStateWriteBank(

@@ -11,6 +11,7 @@
 #include "snes.h"
 #include "console.h"
 #include "snmemmap.h"
+#include "snsufami.h"
 #include "sndebug.h"
 #include "sndbglog.h"
 #include "file.h"
@@ -733,6 +734,7 @@ void SnesSystem::MapMem(SNRomMappingE eRomMapping, Uint32 uFlags)
 	SNCPUSetMemSpeed(&m_Cpu, 0, SNCPU_MEM_SIZE, SNCPU_CYCLE_SLOW);
 
 	m_bSDD1 = FALSE;
+    m_bSPC7110 = (uFlags & SNROM_FLAG_SPC7110) != 0;
 	m_bSRTC = (uFlags & SNROM_FLAG_SRTC) ? TRUE : FALSE;
 	m_bSuperFX = (uFlags & SNROM_FLAG_SUPERFX) ? TRUE : FALSE;
 	m_bSA1 = (uFlags & SNROM_FLAG_SA1) ? TRUE : FALSE;
@@ -758,24 +760,27 @@ void SnesSystem::MapMem(SNRomMappingE eRomMapping, Uint32 uFlags)
 			/* NoMAD1 decodes SRAM through the complete cartridge banks regardless
 			   of ROM size. Keep the legacy small-LoROM full-bank behavior as a
 			   separate compatibility path for ordinary cartridges. */
-			if ((uFlags & SNROM_FLAG_NOMAD1) ||
-			    (m_pRom->GetSRAMBytes() > 0 &&
-			     m_pRom->GetBytes() < 0x200000u))
+			if (!(uFlags & (SNROM_FLAG_ST010 | SNROM_FLAG_ST011)) &&
+			    ((uFlags & SNROM_FLAG_NOMAD1) ||
+			     (m_pRom->GetSRAMBytes() > 0 &&
+			      m_pRom->GetBytes() < 0x200000u)))
 				MapMem(_SnesMemMap_LoRom_SRAMFullHigh);
 
 #if SNES_DSP1
 			if (uFlags & SNROM_FLAG_DSP1) { MapMem(_SnesMemMap_LoRom_DSP1); m_pDsp = &m_DSP1; }
 			if (uFlags & SNROM_FLAG_DSP2) { MapMem(_SnesMemMap_LoRom_DSP1); m_pDsp = &m_DSP2; }
-			// DSP-3 (SD Gundam GX): ainda SEM HLE proprio.  Mapeia a
-			// regiao do DSP, mas m_pDsp fica NULL -> a guarda anti-crash
-			// em ReadDSP1/WriteDSP1 mantem o emulador estavel (status
-			// "pronto", dados 0).  O jogo nao renderiza certo, mas nao
-			// trava.  (Sem dependencia de firmware externo.)
-			if (uFlags & SNROM_FLAG_DSP3)
-			{
-				MapMem(_SnesMemMap_LoRom_DSP1);
-				// m_pDsp permanece NULL (inerte)
-			}
+            // DSP-3 PCB: $20-$3F/$A0-$BF:8000-BFFF DR, C000-FFFF SR.
+            // Do not inherit the DSP1-specific $C0-$CF HDMA aliases.
+            if (uFlags & SNROM_FLAG_DSP3)
+            {
+                for(Uint32 bank=0x20;bank<=0x3f;++bank)
+                    for(unsigned mirror=0;mirror<2;++mirror) {
+                        const Uint32 base=((bank|(mirror?0x80u:0u))<<16)|0x8000u;
+                        SNCPUSetMemSpeed(&m_Cpu,base,0x8000,SNCPU_CYCLE_FAST);
+                        SNCPUSetTrap(&m_Cpu,base,0x8000,ReadDSP1,WriteDSP1);
+                    }
+                m_pDsp=&m_DSP3;
+            }
 			// DSP-4 (Top Gear 3000): HLE self-contained -- NAO precisa de
 			// firmware.  O chip esta sempre disponivel, entao a regiao do
 			// DSP e' sempre mapeada e m_pDsp aponta para o HLE.
@@ -785,6 +790,26 @@ void SnesSystem::MapMem(SNRomMappingE eRomMapping, Uint32 uFlags)
 				m_pDsp = &m_DSP4;
 			}
 #endif
+            if (uFlags & (SNROM_FLAG_ST010 | SNROM_FLAG_ST011))
+            {
+                // The PCB selects the chip port in $60-$67/$E0-$E7:0000-3FFF
+                // and its 4 KiB RAM mirrored in $68-$6F/$E8-$EF:0000-7FFF.
+                // Install full page ranges (not the generic SRAM fast path).
+                for (Uint32 bank=0x60; bank<=0x6f; ++bank)
+                    for (Uint32 mirror=0; mirror<2; ++mirror) {
+                        const Uint32 base=(bank | (mirror ? 0x80u : 0u)) << 16;
+                        const bool ram=bank>=0x68;
+                        const Uint32 size=ram ? 0x8000u : 0x4000u;
+                        SNCPUSetMemSpeed(&m_Cpu,base,size,SNCPU_CYCLE_SLOW);
+                        SNCPUSetTrap(&m_Cpu,base,size,ram ? ReadST010 : ReadST010Port,
+                                      ram ? WriteST010 : WriteST010Port);
+                    }
+                // No conventional LoROM SRAM window on this PCB.
+                for (Uint32 bank=0x70; bank<=0x7d; ++bank)
+                    SNCPUSetTrap(&m_Cpu,bank<<16,0x8000,ReadMem,WriteMem);
+                for (Uint32 bank=0xf0; bank<=0xff; ++bank)
+                    SNCPUSetTrap(&m_Cpu,bank<<16,0x8000,ReadMem,WriteMem);
+            }
 			if (uFlags & SNROM_FLAG_OBC1) { MapMem(_SnesMemMap_OBC1); }
 			if (uFlags & SNROM_FLAG_CX4)
 			{
@@ -838,7 +863,24 @@ void SnesSystem::MapMem(SNRomMappingE eRomMapping, Uint32 uFlags)
 
 		// mode 21h
 		case SNROM_MAPPING_HIROM:
-			_MapHiRomStandard(&m_Cpu, m_pRom->GetData(), m_pRom->GetBytes());
+            if (m_bSPC7110) {
+                MapMem(_SnesMemMap_HiRom_Sys);
+                Uint8 *rom=m_pRom->GetData();
+                SNCPUSetBank(&m_Cpu,0xc00000,0x100000,rom,FALSE);
+                for(unsigned bank=0;bank<0x40;++bank) {
+                    for(unsigned mirror=0;mirror<2;++mirror) {
+                        const Uint32 base=(bank|(mirror?0x80:0))<<16;
+                        SNCPUSetBank(&m_Cpu,base+0x8000,0x8000,
+                                     rom+((bank&15)<<16)+0x8000,FALSE);
+                        SNCPUSetTrap(&m_Cpu,base+0x6000,0x2000,
+                                     ReadSPC7110SRAM,WriteSPC7110SRAM);
+                    }
+                }
+                SNCPUSetTrap(&m_Cpu,0x500000,0x10000,ReadSPC7110Stream,WriteMem);
+                RemapSPC7110();
+                break;
+            }
+            _MapHiRomStandard(&m_Cpu, m_pRom->GetData(), m_pRom->GetBytes());
 			MapMem(_SnesMemMap_HiRom_Sys);
 
 #if SNES_DSP1
@@ -865,6 +907,28 @@ void SnesSystem::MapMem(SNRomMappingE eRomMapping, Uint32 uFlags)
 			_MapExHiRom(&m_Cpu, m_pRom->GetData(), m_pRom->GetBytes());
 			MapMem(_SnesMemMap_ExHiRom_Sys);
 			break;
+
+        case SNROM_MAPPING_SUFAMI:
+        {
+            MapMem(_SnesMemMap_SA1_Sys); // system windows only
+            Uint8 *rom=m_pRom->GetData();
+            for(unsigned slot=0;slot<3;++slot){
+                const unsigned size=slot?m_pRom->GetSufamiROM(slot-1):SNSufami::BiosBytes;
+                if(!size)continue;
+                for(unsigned bank=0;bank<32;++bank)for(unsigned mirror=0;mirror<2;++mirror){
+                    // Never bind WRAM banks $7E/$7F: slot ROM ends at $5F.
+                    const Uint32 addr=((slot*32+bank+(mirror?128:0))<<16)|0x8000;
+                    SNCPUSetBank(&m_Cpu,addr,0x8000,
+                                 rom+slot*SNSufami::MiB+(bank*0x8000)%size,FALSE);
+                }
+            }
+            for(unsigned slot=0;slot<2;++slot)if(m_pRom->GetSufamiRAM(slot))
+                for(unsigned bank=0;bank<4;++bank)for(unsigned mirror=0;mirror<2;++mirror){
+                    const Uint32 addr=((0x60+slot*16+bank+(mirror?128:0))<<16)|0x8000;
+                    SNCPUSetTrap(&m_Cpu,addr,0x8000,ReadSufamiRAM,WriteSufamiRAM);
+                }
+            break;
+        }
 
 		case SNROM_MAPPING_SA1:
 		{
@@ -957,6 +1021,22 @@ void SnesSystem::RemapSDD1(Uint32 uGroupMask)
 		}
 	}
 #endif
+}
+
+// SPC7110 data ROM has independent 1 MiB windows, backed by direct pages.
+void SnesSystem::RemapSPC7110(unsigned groups)
+{
+    if(!m_bSPC7110 || !m_pRom || m_pRom->GetBytes()<=0x100000) return;
+    const unsigned size=m_pRom->GetBytes()-0x100000;
+    Uint8 *data=m_pRom->GetData()+0x100000;
+    for(unsigned g=0;g<3;++g) {
+        if(!(groups&(1u<<g))) continue;
+        const Uint32 addr=0xd00000+(g<<20);
+        const unsigned off=(m_SPC7110.Bank(g)<<20)%size;
+        SNCPUSetBank(&m_Cpu,addr,0x100000,data+off,FALSE);
+        SNCPUSetMemSpeed(&m_Cpu,addr,0x100000,
+                         (m_IO.m_Regs.memsel&1)?SNCPU_CYCLE_FAST:SNCPU_CYCLE_SLOW);
+    }
 }
 
 void SnesSystem::SetFastRom()

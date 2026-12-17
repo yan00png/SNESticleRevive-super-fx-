@@ -1,0 +1,325 @@
+// The emitted R5900 words are executed by the checked host machine-code
+// model, then compared to the single-op reference decoder. No ROM needed.
+#define main unused_hotpath_main
+#include "hotpath_diff.cpp"
+#undef main
+#include <cassert>
+#include "sngsujit.h"
+
+static void verify(SNGSU &g, Uint8 *rom, unsigned romSize, Uint8 *ram,
+                   unsigned ramSize, Int32 budget, unsigned &runs, unsigned &ops)
+{
+    Uint8 rom2[1024], ram2[1024];
+    assert(romSize<=sizeof(rom2) && ramSize<=sizeof(ram2));
+    memcpy(rom2,rom,romSize);memcpy(ram2,ram,ramSize);
+    SNGSU ref=g;
+    ref.m_pRom=rom2;ref.m_pRomFast=rom2;ref.m_pRam=ref.m_pRamFast=ram2;
+    for(unsigned i=0;i<96;++i)
+        if(g.m_FastRomBank[i].base)
+            ref.m_FastRomBank[i].base=rom2+(g.m_FastRomBank[i].base-rom);
+    ref.BindProgramBank();
+
+    Uint32 retired=g.m_Runaway, initial=retired;
+    const Int32 left=g.RunNativeBlock(budget,retired);
+    const unsigned count=retired-initial;
+    if(left==budget) {
+        assert(count==0);
+    } else {
+        assert(count>=3 && left>=0);
+        ++runs;ops+=count;
+        g.m_Runaway=retired;
+        Int32 clocks=0;
+        for(unsigned i=0;i<count;++i){ref.Run(1);clocks+=ref.m_LastStepClocks;}
+        if(clocks!=budget-left){
+            fprintf(stderr,"JIT timing mismatch: expected=%d native=%d count=%u\n",clocks,budget-left,count);
+            abort();
+        }
+    }
+    hash=14695981039346656037ULL;state(g,ram,ramSize);digest(rom,romSize);
+    const Uint64 actual=hash;
+    hash=14695981039346656037ULL;state(ref,ram2,ramSize);digest(rom2,romSize);
+    if(actual!=hash) {
+        fprintf(stderr,"JIT mismatch pc=%04x opcode=%02x budget=%d count=%u left=%d\n",
+                ref.m_R[15],ref.m_Pipeline,budget,count,left);
+        fprintf(stderr,"plot mode %u por %u color %u X %04x/%04x Y %04x/%04x flags %02x/%02x\n",
+                g.m_SCMR,g.m_POR,g.m_Color,g.m_R[1],ref.m_R[1],g.m_R[2],ref.m_R[2],
+                g.m_PixFlags[0],ref.m_PixFlags[0]);
+        for(unsigned i=0;i<8;++i)fprintf(stderr,"%02x/%02x ",g.m_PixColor[0][i],ref.m_PixColor[0][i]);
+        fprintf(stderr,"\n");
+        abort();
+    }
+}
+
+static void warmAndModify()
+{
+    unsigned runs=0,ops=0;
+    // Same PC, same first four bytes, changed operand later in block:
+    // stale compiled code must never be used. Also exercise line invalidation.
+    for(unsigned trial=0;trial<80;++trial) {
+        Uint8 rom[1024]={},ram[1024]={};
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CBR=0xbe00;g.m_CacheValid=trial==79?0:~0u;g.m_R[15]=0xbe01;
+        g.m_Pipeline=0xf0;g.m_PipelineFetchClocks=2;g.m_bGo=TRUE;
+        memset(g.m_Cache,1,sizeof(g.m_Cache));
+        // Keep the modified immediate beyond the hint signature and
+        // make the trace long enough for normal JIT admission.
+        const Uint8 body[]={0x34,0x12,0xd0,0xf1,(Uint8)(trial<40?0x11:0x77),0x33,
+                            0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0x00};
+        memcpy(g.m_Cache+1,body,sizeof(body));
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),64,runs,ops);
+    }
+    assert(runs>=20 && ops>=100);
+    printf("JIT cache warm/reuse/modification: %u native blocks, %u retired; PASS\n",runs,ops);
+}
+
+static void repeatDivision()
+{
+    unsigned cases=0;
+    for(Uint32 cost=3;cost<=128;++cost) {
+        const Uint32 reciprocal=GsuJit::RepeatReciprocal(cost);
+        for(Uint32 n=0;n<=4096;++n) {
+            assert(GsuJit::RepeatQuotient(n,cost,reciprocal)==n/cost);
+            ++cases;
+        }
+        // Exercise both signed cycle-budget extremes and the full unsigned
+        // arithmetic range, including values just around multiples.
+        for(Uint32 n : {0x7fffffffu,0x80000000u,0xffffffffu}) {
+            const Uint32 multiple=(n/cost)*cost;
+            for(Uint32 value : {n,multiple,multiple-1})
+                assert(GsuJit::RepeatQuotient(value,cost,reciprocal)==value/cost);
+            cases+=3;
+        }
+    }
+    printf("JIT repeat division: %u exact quotient cases; PASS\n",cases);
+}
+
+// Exercise the actual scheduler dispatcher rather than calling one native
+// leaf directly. Switch between cold-sized and short slices, and change a
+// cached operand from the CPU side while the same loop is still running.
+static void slicedDispatch()
+{
+    unsigned hotHits=0, nativeRuns=0;
+    for(unsigned speed=0;speed<2;++speed) {
+        Uint8 rom[1024]={},ram[1024]={},rom2[1024]={},ram2[1024]={};
+        SNGSU g, ref;
+        g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));
+        ref.SetMemory(rom2,sizeof(rom2),ram2,sizeof(ram2));
+        const Uint8 body[]={0xd1,0xd2,0xd3,0xd4,0xf0,0x34,0x12,
+                            0xd5,0xd6,0xd7,0xd8,0xd9,0x05,0xf2,0x01};
+        for(SNGSU *chip : {&g,&ref}) {
+            chip->Reset();
+            chip->m_CLSR=speed;
+            chip->m_CBR=0xef00;
+            chip->m_CacheValid=~0u;
+            chip->m_R[15]=0xef01;
+            chip->m_Pipeline=1;
+            chip->m_PipelineFetchClocks=2-speed;
+            chip->m_bGo=TRUE;
+            memset(chip->m_Cache,1,sizeof(chip->m_Cache));
+            memcpy(chip->m_Cache+1,body,sizeof(body));
+        }
+        for(unsigned i=0;i<1200;++i) {
+            // R15 and the latched opcode are deliberately left alone:
+            // an external write may occur anywhere in the trace.
+            if(i==200 || i==700) {
+                const Uint8 value=i==200?0x78:0xab;
+                // CPU cache writes incorporate the low nine bits of CBR.
+                const Uint16 reg=0x3100+((6-(g.m_CBR&511))&511);
+                g.WriteReg(reg,value);
+                ref.WriteReg(reg,value);
+            }
+            const Int32 budgets[]={128,1,4,16,64,7,32,96};
+            const Int32 budget=budgets[i%8];
+            const Int32 nativeLeft=g.RunActiveCycles(budget);
+            Int32 refLeft=budget;
+            while(refLeft>0 && ref.IsRunning()) {
+                ref.Run(1);
+                refLeft-=ref.m_LastStepClocks;
+            }
+            assert(nativeLeft==refLeft && g.IsRunning() && ref.IsRunning());
+            hash=14695981039346656037ULL;state(g,ram,sizeof(ram));
+            const Uint64 actual=hash;
+            hash=14695981039346656037ULL;state(ref,ram2,sizeof(ram2));
+            if(actual!=hash) {
+                fprintf(stderr,"JIT slice mismatch speed=%u slice=%u budget=%d\n",speed,i,budget);
+                abort();
+            }
+        }
+        nativeRuns+=g.JitRuns();
+        hotHits+=g.JitHotHits();
+    }
+    assert(nativeRuns>0 && hotHits>0);
+    printf("JIT scheduled slices: 2400 state comparisons, %u native runs, %u hot hits; PASS\n",
+           nativeRuns,hotHits);
+}
+
+static void repeatLoop()
+{
+    unsigned runs=0,ops=0,repeat=0;
+    for(unsigned trial=0;trial<96;++trial) {
+        Uint8 rom[1024]={},ram[1024]={};
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CBR=0xab00;g.m_CacheValid=~0u;g.m_R[15]=0xab01;
+        g.m_R[13]=0xab01;g.m_R[12]=(trial&1)?3:0;
+        g.m_R[1]=0xfffe;g.m_R[2]=trial;
+        g.m_Pipeline=1;g.m_PipelineFetchClocks=2;g.m_bGo=TRUE;
+        memset(g.m_Cache,1,sizeof(g.m_Cache));
+        const Uint8 body[]={0xd1,0xd2,0x3c,1,0};
+        memcpy(g.m_Cache+1,body,sizeof(body));
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),64,runs,ops);
+        repeat+=g.JitRepeatOps();
+    }
+    assert(repeat>100);
+    printf("JIT native LOOP: %u extra guest instructions through native back edge; PASS\n",repeat);
+}
+
+static void repeatMemory()
+{
+    unsigned runs=0,ops=0,repeat=0;
+    for(unsigned mode=0;mode<3;++mode)
+    for(unsigned speed=0;speed<2;++speed)
+    for(unsigned trial=0;trial<120;++trial) {
+        Uint8 rom[1024]={},ram[1024]={};
+        for(unsigned i=0;i<1024;++i)ram[i]=(Uint8)(i+trial);
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CLSR=speed;g.m_CBR=0xca00;g.m_CacheValid=~0u;
+        g.m_R[15]=g.m_R[13]=(Uint16)(0xca01+mode*64);
+        g.m_R[12]=3;g.m_R[1]=(Uint16)(trial*2+1);g.m_R[0]=0x1234;
+        g.m_Pipeline=1;g.m_PipelineFetchClocks=2-speed;g.m_bGo=TRUE;
+        memset(g.m_Cache,1,sizeof(g.m_Cache));
+        // NOP / store / load sees that store / INC / LOOP / NOP;
+        // second fixture carries a pending byte into the next iteration.
+        const Uint8 body0[]={0x31,0x41,0xd1,0x3c,1,0};
+        const Uint8 body1[]={0x31,0xd1,0x3c,1,0};
+        const Uint8 body2[]={0xd1,0xd2,0x05,0xfc,1,0};
+        if(mode==1) {
+            g.m_RamDelay=(4+2-speed)-2*(2-speed);
+            g.m_RamBufValid=TRUE;g.m_RamPendingAddr=1023;g.m_RamPendingData=0x5a;
+        }
+        const Uint8 *body=mode==0?body0:mode==1?body1:body2;
+        const unsigned len=mode==0?sizeof(body0):mode==1?sizeof(body1):sizeof(body2);
+        memcpy(g.m_Cache+1+mode*64,body,len);
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),128,runs,ops);
+        repeat+=g.JitRepeatOps();
+    }
+    assert(repeat>1000);
+    printf("JIT RAM read/write/steady pending and BRA: %u extra native-loop instructions; PASS\n",repeat);
+}
+
+static void branchTrace()
+{
+    unsigned runs=0,ops=0;
+    for(unsigned trial=0;trial<100;++trial) {
+        Uint8 rom[1024]={},ram[1024]={};
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CBR=0xac00;g.m_CacheValid=~0u;g.m_R[15]=0xac01;
+        g.m_Pipeline=1;g.m_PipelineFetchClocks=2;g.m_bGo=TRUE;
+        memset(g.m_Cache,0,sizeof(g.m_Cache));
+        const Uint8 body[]={0xd1,5,4,0xa2,0,0,0,0x7f,0xd3,0xd4,0xd5,
+                            0xd6,0xd7,0xd8,0xd9,0};
+        memcpy(g.m_Cache+1,body,sizeof(body));
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),trial&1?8:64,runs,ops);
+    }
+    assert(ops>100);
+    printf("JIT forward BRA trace including immediate delay slot: %u retired; PASS\n",ops);
+}
+
+static void plotInteriorCases()
+{
+    unsigned runs=0,ops=0;
+    for(unsigned mode=0;mode<4;++mode)
+    for(unsigned por=0;por<32;++por)
+    for(unsigned x=0;x<8;++x)
+    for(unsigned variant=0;variant<8;++variant) {
+        Uint8 rom[1024]={},ram[1024]={};
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CBR=0xcd00;g.m_CacheValid=~0u;g.m_R[15]=0xcd01;
+        g.m_Pipeline=0x4c;g.m_PipelineFetchClocks=2;g.m_bGo=TRUE;
+        g.m_R[1]=0xfff0+x;g.m_R[2]=0x12a1+(variant&1);
+        g.m_SCMR=mode;g.m_POR=por;
+        const Uint8 colors[]={0,0x10,0x01,0xab,0xff,0x80,0x08,0x37};
+        g.m_Color=colors[variant];
+        g.m_PixOffset[0]=(Uint16)(((g.m_R[2]&255)*32)+((g.m_R[1]&255)>>3));
+        if(variant==7)g.m_PixOffset[0]++;
+        g.m_PixFlags[0]=variant==6?0xfe:0x20;
+        memset(g.m_PixColor,0x5a,sizeof(g.m_PixColor));
+        memset(g.m_Cache,0,sizeof(g.m_Cache));
+        const Uint8 body[]={0xd2,0xd3,0x01,0xd4,0xd5,0xd6,0xd7,0};
+        memcpy(g.m_Cache+1,body,sizeof(body));
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),64,runs,ops);
+    }
+    assert(runs>1000);
+    printf("JIT PLOT interior: %u native blocks, %u guest instructions; PASS\n",runs,ops);
+}
+
+static void randomized()
+{
+    Uint8 rom[1024],ram[1024];
+    unsigned runs=0,ops=0;
+    Uint32 covered[256]={};
+    for(unsigned speed=0;speed<2;++speed)
+    for(unsigned mode=0;mode<4;++mode)
+    for(unsigned op=0;op<256;++op)
+    for(unsigned variant=0;variant<32;++variant) {
+        for(auto &v:rom)v=(Uint8)next();
+        for(auto &v:ram)v=(Uint8)next();
+        SNGSU g;g.SetMemory(rom,sizeof(rom),ram,sizeof(ram));g.Reset();
+        g.m_CLSR=speed;g.m_CFGR=variant&1?0x20:0;g.m_RAMBR=variant&1;
+        g.m_bGo=TRUE;g.m_CBR=variant&2?0:0x8000;g.m_CacheValid=~0u;
+        const Uint16 pc=(Uint16)(0x8000+((variant&8)?485:next()%400));
+        for(auto &r:g.m_R)r=(Uint16)next();
+        g.m_R[15]=pc;g.m_PBR=variant&16?0x70:0;g.BindProgramBank();
+        g.m_R[12]=(Uint16)(variant&1?0:2);
+        g.m_PipelineFetchClocks=(variant&2?6:2)-speed;
+        g.m_bCY=next()&1;g.m_bOV=next()&1;g.WriteZS(next()&1,next()&1);
+        g.m_RomBuffer=(Uint8)next();g.m_RomBufValid=TRUE;
+        g.m_Color=(Uint8)next();g.m_POR=next()&31;
+        if(variant&4) {
+            g.m_RomDelay=3;g.m_bRomRead=TRUE;g.m_RomPendingBank=0;
+            g.m_RomPendingAddr=(Uint16)next();
+        }
+        if(variant&8) {
+            g.m_RamDelay=3;g.m_RamBufValid=TRUE;
+            g.m_RamPendingAddr=next()&1023;g.m_RamPendingData=(Uint8)next();
+        }
+        // Prefix sequence puts the tested opcode after at least two
+        // retirements. Operand/displacement bytes and later opcodes vary.
+        const unsigned src=next()&15,dst=next()%14;
+        g.m_Pipeline=(Uint8)((variant&1?0xb0:0x20)|src);
+        Uint8 body[32];
+        memset(body,1,sizeof(body));
+        unsigned n=0;
+        body[n++]=(Uint8)(0x10|dst);
+        if(mode)body[n++]=(Uint8)(0x3c+mode);
+        body[n++]=(Uint8)op;
+        body[n++]=(Uint8)next();
+        body[n++]=(Uint8)next();
+        body[n++]=0xd2;body[n++]=0xe3;body[n++]=0x4f;body[n++]=0x00;
+        if(variant&2) {
+            Uint8 *code=(variant&16)?ram:rom;
+            memcpy(code+(pc&1023),body,sizeof(body));
+        } else {
+            memcpy(g.m_Cache+(Uint16)(pc-g.m_CBR),body,
+                   ((Uint16)(pc-g.m_CBR)+sizeof(body)>512)?512-(Uint16)(pc-g.m_CBR):sizeof(body));
+        }
+        const unsigned before=runs;
+        verify(g,rom,sizeof(rom),ram,sizeof(ram),32+next()%96,runs,ops);
+        covered[op]+=runs!=before;
+    }
+    unsigned families=0;for(auto x:covered)families+=x!=0;
+    assert(runs>5000 && ops>20000 && families>180);
+    printf("JIT randomized: 65536 cases; %u native blocks, %u retired, %u opcode-entry variants; PASS\n",runs,ops,families);
+}
+int main()
+{
+    repeatDivision();
+    warmAndModify();
+    slicedDispatch();
+    repeatLoop();
+    repeatMemory();
+    branchTrace();
+    plotInteriorCases();
+#if SNGSU_JIT_FORCE
+    randomized();
+#endif
+}

@@ -38,6 +38,25 @@ extern "C" {
 	(PS2MEM_SCRATCHPAD + SNPPU_DMA_HIRES_OFFSET)
 #define SNPPU_DMA_HIRES_BYTES (512 * sizeof(Uint16))
 
+/* The PPU render info ends below 6 KiB. These 2 KiB are exclusively
+   renderer-owned between Begin/End; the SPC mixer borrows scratchpad
+   only after End. The GIF staging region still starts at 8 KiB. */
+#define SNPPU_GS_PALETTE_OFFSET (6 * 1024)
+#if SNPPU_GS_SCRATCH_LUT
+typedef char SNPPUGSPaletteLayoutCheck[
+    (sizeof(SnesRender8pInfoT) <= SNPPU_GS_PALETTE_OFFSET &&
+     SNPPU_GS_PALETTE_OFFSET + sizeof(SnesPPUProbePaletteTables) <= SNPPU_DMA_HIRES_OFFSET) ? 1 : -1];
+#endif
+
+SnesPPUProbePaletteTables &SNPPUBlendGS::ProbeTables()
+{
+#if SNPPU_GS_SCRATCH_LUT
+    return *(SnesPPUProbePaletteTables *)(PS2MEM_SCRATCHPAD + SNPPU_GS_PALETTE_OFFSET);
+#else
+    return m_ProbeTables;
+#endif
+}
+
 /* Three contiguous carrier rows fit before the scratchpad lookup table. */
 #define SNPPU_RAW_BATCH_LINES 3u
 typedef char SNPPURawBatchLayoutCheck[
@@ -65,8 +84,13 @@ struct SNPPUGSDiagT
 	Uint32 BlackLines;
 	Uint32 BlackSpans;
 	Uint32 DirectMainLines;
+	Uint32 DimDirectLines;
 	Uint32 FixedSubLines;
 	Uint32 StageMismatch;
+    // Sparse samples of finalized RGB, separate from DMA staging checks.
+    Uint32 PixelSamples, PixelMismatch, BackdropSamples, BackdropBlue, BlueSamples, BackdropLutRepairs, BackdropDarkBlue;
+    Uint32 SampleLine, SampleX, SampleIndices, SampleFlags;
+    Uint32 SamplePalette0, SampleFixed, SampleExpected, SampleOutput;
 	Uint32 SourceHash;
 	Uint32 StageHash;
 	Uint32 Expected[SNPPU_GS_DIAG_SAMPLES];
@@ -143,11 +167,11 @@ void SNPPUBlendGS::UpdatePaletteEntry(SNPPUBlendInfoT *pInfo, Uint32 uAddr, Uint
 	if (pPal->Color32[uAddr] != uData)
 	{
 		pPal->Color32[uAddr] = uData;
+        m_ProbePairCache.Invalidate();
         if (m_bProbeLutReady) {
             unsigned i = (uAddr & ~0x18u) | ((uAddr & 0x10u) >> 1) | ((uAddr & 8u) << 1);
-            m_ProbeLut[i] = SnesPPUProbeCarrier(uData, SNES_CARRIER_NATIVE_HIRES);
-            m_ProbePacked[i] = SnesPPUProbePack(uData);
-            m_ProbeFixedCache.BindPaletteEntry(i, m_ProbePacked[i]);
+            ProbeTables().Set(i, uData, SNES_CARRIER_NATIVE_HIRES, m_ProbeFixedCache);
+            m_DimLut.Set(i, ProbeTables().packed[i]);
         }
 	}
 }
@@ -160,6 +184,8 @@ void SNPPUBlendGS::UpdatePalette(SNPPUBlendInfoT *pInfo, Uint16 *pCGRam, Uint32 
 	PROF_ENTER("SNPPUBlendUpdatePalette");
 
 	m_bProbeLutReady = FALSE;
+    m_DimLut.Reset();
+    m_ProbePairCache.Invalidate();
 	pPal->Color32[0] = SNPPUColorConvert15to32(pCGRam[0]);
 	for (iEntry=1; iEntry < 256; iEntry++)
 	{
@@ -223,6 +249,7 @@ static void _GPFifoUploadTextureTracked(int TBP, int TBW, int xofs,
 void SNPPUBlendGS::Begin(CRenderSurface *pTarget)
 {
     m_bProbeLutReady = FALSE;
+    m_DimLut.Reset();
     // Fixed-effect cache is keyed by real source color and effect; it lives in EE RAM.
 #if SNDBG_LOG
 	_SNPPUGSDiagEnsureSession();
@@ -319,7 +346,7 @@ void SNPPUBlendGS::End()
 	{
 		Uint32 uLines = _SNPPUGSDiag.Lines ? _SNPPUGSDiag.Lines : 1;
 		Uint32 uSync = _SNPPUGSDiag.SyncCalls ? _SNPPUGSDiag.SyncCalls : 1;
-		DLog("[snes-gs] frames/lines=%u/%u avgcyc sync/copy/kick=%u/%u/%u avg-copy-bytes=%u pal-uploads/full/sparse=%u/%u/%u pal-gif-bytes=%u intensity-lines=%u direct-main-lines=%u fixed-sub-lines=%u black-lines=%u black-spans=%u ticks-sync/copy/kick=%u/%u/%u sync-calls=%u",
+		DLog("[snes-gs] frames/lines=%u/%u avgcyc sync/copy/kick=%u/%u/%u avg-copy-bytes=%u pal-uploads/full/sparse=%u/%u/%u pal-gif-bytes=%u intensity-lines=%u direct-main-lines=%u fixed-sub-lines=%u black-lines=%u black-spans=%u ticks-sync/copy/kick=%u/%u/%u sync-calls=%u dim-direct-lines=%u",
 			(unsigned)_SNPPUGSDiag.Frames, (unsigned)_SNPPUGSDiag.Lines,
 			(unsigned)(_SNPPUGSDiag.SyncCycles / uSync),
 			(unsigned)(_SNPPUGSDiag.CopyCycles / uLines),
@@ -337,7 +364,26 @@ void SNPPUBlendGS::End()
 			(unsigned)_SNPPUGSDiag.SyncCycles,
 			(unsigned)_SNPPUGSDiag.CopyCycles,
 			(unsigned)_SNPPUGSDiag.KickCycles,
-			(unsigned)_SNPPUGSDiag.SyncCalls);
+			(unsigned)_SNPPUGSDiag.SyncCalls,
+            (unsigned)_SNPPUGSDiag.DimDirectLines);
+        DLog("[snes-gs-pair] lookups/misses/skipped=%u/%u/%u",
+            (unsigned)m_ProbePairCache.totalProbes, (unsigned)m_ProbePairCache.totalMisses,
+            (unsigned)m_ProbePairCache.skipped);
+        m_ProbePairCache.totalProbes = m_ProbePairCache.totalMisses = m_ProbePairCache.skipped = 0;
+        DLog("[snes-gs-cell] lookups/misses/skipped=%u/%u/%u",
+            (unsigned)m_ProbePairCache.totalCellProbes, (unsigned)m_ProbePairCache.totalCellMisses,
+            (unsigned)m_ProbePairCache.cellSkipped);
+        m_ProbePairCache.totalCellProbes = m_ProbePairCache.totalCellMisses = m_ProbePairCache.cellSkipped = 0;
+        DLog("[snes-gs-pixels] samples/mismatch/backdrop/backdrop-blue/blue=%u/%u/%u/%u/%u lut-repairs=%u example y/x=%u/%u main/sub=%02X/%02X flags=%02X pal0/fixed/expected/output=%08X/%08X/%08X/%08X dark-backdrop-blue=%u",
+            (unsigned)_SNPPUGSDiag.PixelSamples, (unsigned)_SNPPUGSDiag.PixelMismatch,
+            (unsigned)_SNPPUGSDiag.BackdropSamples, (unsigned)_SNPPUGSDiag.BackdropBlue,
+            (unsigned)_SNPPUGSDiag.BlueSamples, (unsigned)_SNPPUGSDiag.BackdropLutRepairs,
+            (unsigned)_SNPPUGSDiag.SampleLine, (unsigned)_SNPPUGSDiag.SampleX,
+            (unsigned)(_SNPPUGSDiag.SampleIndices & 255u),
+            (unsigned)(_SNPPUGSDiag.SampleIndices >> 8),
+            (unsigned)_SNPPUGSDiag.SampleFlags, (unsigned)_SNPPUGSDiag.SamplePalette0,
+            (unsigned)_SNPPUGSDiag.SampleFixed, (unsigned)_SNPPUGSDiag.SampleExpected,
+            (unsigned)_SNPPUGSDiag.SampleOutput, (unsigned)_SNPPUGSDiag.BackdropDarkBlue);
 		#if SNDBG_DEEP
 		DLog("[snes-gs-deep] mismatch stage/copy=%u/0",
 			(unsigned)_SNPPUGSDiag.StageMismatch);
@@ -353,6 +399,9 @@ void SNPPUBlendGS::End()
 	}
 #endif
 
+    // The SPC mixer can overwrite scratchpad after End; no palette access
+    // may trust those tables until the next rendered frame rebuilds them.
+    m_bProbeLutReady = FALSE;
     m_pTarget = NULL;
 }
 
@@ -361,12 +410,23 @@ SNPPUBlendGS::SNPPUBlendGS(Uint32 uOutAddr)
       m_nRawLines(0), m_iRawFirstLine(0), m_bProbeLutReady(FALSE)
 {
     m_ProbeFixedCache.Reset();
+    m_ProbePairCache.Reset();
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    // Check the actual MMI instructions once per renderer construction;
+    // retain the bit-exact scalar path if a native check fails.
+    SnesPPUProbeMmiReady = SnesPPUProbeCheckNativeMath();
 #if SNDBG_LOG
-    DLog("[snes-gs-layout] renderer=ee-raw vram out=%X scratch render/stage=%08X/%08X bytes=%u/%u carrier=%ux256 psm=%u",
+    DLog("[snes-gs-mmi-math] self-test=%s vectors=4096",
+         SnesPPUProbeMmiReady ? "pass" : "fallback");
+#endif
+#endif
+#if SNDBG_LOG
+    DLog("[snes-gs-layout] renderer=ee-raw vram out=%X scratch render/stage=%08X/%08X bytes=%u/%u carrier=%ux256 psm=%u scratch-lut=%u lut=%08X",
         (unsigned)uOutAddr, (unsigned)PS2MEM_SCRATCHPAD,
         (unsigned)SNPPU_DMA_HIRES_ADDR, (unsigned)sizeof(SnesRender8pInfoT),
         (unsigned)(SNPPU_RAW_BATCH_LINES * SNPPU_DMA_HIRES_BYTES),
-        SNES_CARRIER_WIDTH, SNES_CARRIER_PSM);
+        SNES_CARRIER_WIDTH, SNES_CARRIER_PSM, SNPPU_GS_SCRATCH_LUT,
+        (unsigned)(unsigned long)&ProbeTables());
 #endif
 }
 
@@ -376,38 +436,106 @@ void SNPPUBlendGS::Exec(SNPPUBlendInfoT *pInfo, Int32 iLine,
 {
     if (!m_pTarget || iLine < 0 || iLine >= 256) return;
     const Bool bApplyIntensity = uIntensity < 15;
-    const Bool bDirectMain = pColorMask == NULL && !bApplyIntensity;
+    const Bool bDirectMain = pColorMask == NULL;
     Uint32 *pStage = BeginRawLine(iLine);
 #if SNDBG_LOG
     Uint32 start = ProfCtrGetCycle();
 #endif
+    SnesPPUProbePaletteTables &tables = ProbeTables();
     if (!m_bProbeLutReady)
     {
-        for (unsigned i=0;i<256;++i)
-        {
-            Uint32 rgba = SnesPPUProbePalette(pInfo->Pal->Color32, i);
-            m_ProbeLut[i] = SnesPPUProbeCarrier(rgba, SNES_CARRIER_NATIVE_HIRES);
-            m_ProbePacked[i] = SnesPPUProbePack(rgba);
-            m_ProbeFixedCache.BindPaletteEntry(i, m_ProbePacked[i]);
-        }
+        tables.Rebuild(pInfo->Pal->Color32, SNES_CARRIER_NATIVE_HIRES, m_ProbeFixedCache);
+        m_ProbePairCache.Invalidate();
         m_bProbeLutReady = TRUE;
     }
-    if (bDirectMain)
-        SnesPPUProbeFastDirect(pStage, pInfo->uMain8, m_ProbeLut);
+    // The raw carrier uses two independent representations of CGRAM.
+    // Keep entry zero coherent even if a transient line invalidated one.
+    const Uint32 backdrop = pInfo->Pal->Color32[0];
+    if (tables.RepairBackdrop(backdrop, SNES_CARRIER_NATIVE_HIRES, m_ProbeFixedCache))
+    {
+        m_DimLut.Set(0, tables.packed[0]);
+        m_ProbePairCache.Invalidate();
+#if SNDBG_LOG
+        ++_SNPPUGSDiag.BackdropLutRepairs;
+#endif
+    }
+    const Uint32 *directLut = bDirectMain ?
+        (bApplyIntensity ? m_DimLut.TryGet(tables.packed, uIntensity, SNES_CARRIER_NATIVE_HIRES) : tables.lut) : NULL;
+    if (directLut)
+        SnesPPUProbeFastDirect(pStage, pInfo->uMain8, directLut);
     else
         SnesPPUProbeComposeFast<SNES_CARRIER_NATIVE_HIRES,true>(
-            pStage, pInfo->uMain8, pInfo->uSub8, m_ProbeLut,
-            m_ProbePacked,
+            pStage, pInfo->uMain8, pInfo->uSub8, tables.lut,
+            tables.packed,
             pColorMask ? pColorMask[0].uMask8 : NULL,
             pColorMask ? pColorMask[1].uMask8 : NULL,
             pColorMask ? pColorMask[2].uMask8 : NULL,
             SNPPUColorConvert15to32(uFixedColor32), bFixedSub,
-            bAddSub, uIntensity, &m_ProbeFixedCache);
+            bAddSub, uIntensity, &m_ProbeFixedCache, &m_ProbePairCache);
 #if SNDBG_LOG
     _SNPPUGSDiag.CopyCycles += ProfCtrGetCycle() - start;
-    if (bDirectMain) ++_SNPPUGSDiag.DirectMainLines;
+    if (bDirectMain && !bApplyIntensity) ++_SNPPUGSDiag.DirectMainLines;
+    if (directLut && bApplyIntensity) ++_SNPPUGSDiag.DimDirectLines;
     if (bApplyIntensity) ++_SNPPUGSDiag.IntensityLines;
     if (bFixedSub) ++_SNPPUGSDiag.FixedSubLines;
+
+    // Check 8 spaced pixels on seven lines per rendered frame. Use the
+    // original CLUT and scalar formula, never the optimized LUT/cache, so
+    // a palette/backdrop issue can be distinguished from raw GIF/GS issues.
+    // Alpha is not sampled by the RGB-only screen blit.
+    if ((iLine & 31) == 16)
+    {
+        const Uint32 *pal = pInfo->Pal->Color32;
+        const Uint32 fixed = SNPPUColorConvert15to32(uFixedColor32);
+        for (unsigned x = 8; x < 256; x += 32)
+        {
+            const unsigned mi = pInfo->uMain8[x];
+            const unsigned bit = 1u << (x & 7), group = x >> 3;
+            const bool mainOn = !pColorMask || (pColorMask[0].uMask8[group] & bit);
+            const bool subOn = pColorMask && (pColorMask[1].uMask8[group] & bit);
+            const bool half = pColorMask && (pColorMask[2].uMask8[group] & bit);
+            const unsigned si = subOn && !bFixedSub ? pInfo->uSub8[x] : 0;
+            const Uint32 rgb = SnesPPUProbePalette(pal,mi);
+            const Uint32 operand = si ? SnesPPUProbePalette(pal,si) : fixed;
+            const Uint32 expected = SnesPPUProbeCarrier(
+                (pColorMask || bApplyIntensity) ?
+                SnesPPUProbeBlendPixel(rgb,operand,mainOn,subOn,half,bAddSub,uIntensity) : rgb,
+                SNES_CARRIER_NATIVE_HIRES);
+            const Uint32 rgbMask = SNES_CARRIER_NATIVE_HIRES ? 0x7fff7fffu : 0x00ffffffu;
+            const Uint32 actual = pStage[x];
+            const bool mismatch = ((expected ^ actual) & rgbMask) != 0;
+            const unsigned r = SNES_CARRIER_NATIVE_HIRES ? (actual & 31u) << 3 : actual & 255u;
+            const unsigned g = SNES_CARRIER_NATIVE_HIRES ? (actual >> 2) & 248u : (actual >> 8) & 255u;
+            const unsigned b = SNES_CARRIER_NATIVE_HIRES ? (actual >> 7) & 248u : (actual >> 16) & 255u;
+            const bool blue = b >= 160u && b > r + 64u && b > g + 64u;
+            const bool backdropBlue = blue && mi == 0;
+            const bool darkBackdropBlue = !blue && mi == 0 && b >= 24u &&
+                b > r + 16u && b > g + 16u;
+            if (darkBackdropBlue) ++_SNPPUGSDiag.BackdropDarkBlue;
+            ++_SNPPUGSDiag.PixelSamples;
+            if (mi == 0) ++_SNPPUGSDiag.BackdropSamples;
+            // Prefer mismatches over merely blue (which may be legitimate).
+            if ((mismatch && !_SNPPUGSDiag.PixelMismatch) ||
+                (!_SNPPUGSDiag.PixelMismatch &&
+                 ((backdropBlue && !_SNPPUGSDiag.BackdropBlue) ||
+                  (darkBackdropBlue && _SNPPUGSDiag.BackdropDarkBlue == 1 && !_SNPPUGSDiag.BackdropBlue) ||
+                  (blue && !_SNPPUGSDiag.BlueSamples))))
+            {
+                _SNPPUGSDiag.SampleLine = iLine;
+                _SNPPUGSDiag.SampleX = x;
+                _SNPPUGSDiag.SampleIndices = mi | (si << 8);
+                _SNPPUGSDiag.SampleFlags = unsigned(mainOn) | (unsigned(subOn)<<1) |
+                    (unsigned(half)<<2) | (unsigned(bAddSub != 0)<<3) | (uIntensity<<4);
+                _SNPPUGSDiag.SamplePalette0 = pal[0];
+                _SNPPUGSDiag.SampleFixed = fixed;
+                _SNPPUGSDiag.SampleExpected = expected;
+                _SNPPUGSDiag.SampleOutput = actual;
+            }
+            if (mismatch) ++_SNPPUGSDiag.PixelMismatch;
+            if (blue) ++_SNPPUGSDiag.BlueSamples;
+            if (backdropBlue) ++_SNPPUGSDiag.BackdropBlue;
+        }
+    }
 #endif
     EndRawLine();
 }

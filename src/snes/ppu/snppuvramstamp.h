@@ -1,4 +1,4 @@
-/* Conservative VRAM dependency stamps for decoded Mode 1/5 BG lines. */
+/* Conservative VRAM dependency stamps for decoded Mode 0/1/3/5 BG lines. */
 #ifndef _SNPPUVRAMSTAMP_H
 #define _SNPPUVRAMSTAMP_H
 
@@ -29,7 +29,7 @@ struct SnesPPUVramStampT
 		Uint32 uEpoch, uKey, uStamp;
 	};
 #if SNPPU_BG_CACHE_ROWMEMO
-	/* Mode 1/5 uses the same tile dependency set for the eight fine-Y
+	/* Normal BG and Mode 5 use the same tile dependency set for the eight fine-Y
 	   scanlines inside one tile row.  Cache the dependency generation while
 	   VRAM's epoch is unchanged so hits do not re-walk all 33 tiles. */
 	struct LineMemoT
@@ -38,7 +38,7 @@ struct SnesPPUVramStampT
 		Uint32 uState;
 		Uint32 uConfig;
 		Uint32 uStamp;
-		Uint32 uRegionStamp; // conservative whole-BG generation at last exact walk
+		Uint32 uDependencyPages; // physical map/CHR pages used by the exact walk
 		Uint32 nTiles;
 	};
 #endif
@@ -114,10 +114,12 @@ struct SnesPPUVramStampT
 		Uint32 nScreenPages = pInfo->uScrSize == 3u ? 4u :
 			(pInfo->uScrSize ? 2u : 1u);
 		Uint32 uChrPage = (pInfo->uChrAddr >> 10) & 31u;
-		Uint32 nChrPages = pInfo->uBitDepth == 2u ? 8u : 16u;
+		Uint32 nChrPages = pInfo->uBitDepth == 2u ? 8u :
+			(pInfo->uBitDepth == 4u ? 16u : 32u);
 		/* Normal 16x16 fetch can add 17 to the 10-bit tile number.
 		   Native-hires fetch masks each physical half back to 10 bits. */
-		if (uMode == 1u && pInfo->uChrSize) ++nChrPages;
+		if ((uMode == 0u || uMode == 1u || uMode == 3u) &&
+		    pInfo->uChrSize && nChrPages < 32u) ++nChrPages;
 		Uint32 uKey = uScreenPage | (nScreenPages << 5) |
 			(uChrPage << 8) | (nChrPages << 13);
 		RegionT *pRegion = &Regions[iBG];
@@ -140,19 +142,20 @@ struct SnesPPUVramStampT
 		}
 		return pRegion->uStamp;
 	}
-	/* Only real, register-aligned Mode 1 layouts are eligible. For other
+	/* Only real, register-aligned normal-resolution layouts are eligible. For other
 	   layouts retain the exact per-epoch dependency walk. A 16x16 tile
 	   can add 17 to its index; GetBGGeneration includes the extra page. */
 	static inline Bool CanReuseRegion(Uint32 uMode, const SnesBGInfoT *pInfo,
 		Uint32 nTiles)
 	{
-		return uMode == 1u && nTiles == 33u &&
-			(pInfo->uBitDepth == 2u || pInfo->uBitDepth == 4u) &&
+		return (uMode == 0u || uMode == 1u || uMode == 3u) && nTiles == 33u &&
+			(pInfo->uBitDepth == 2u || pInfo->uBitDepth == 4u ||
+			 (uMode == 3u && pInfo->uBitDepth == 8u)) &&
 			!(pInfo->uScrAddr & 1023u) && !(pInfo->uChrAddr & 4095u) &&
 			pInfo->uScrSize <= 3u && pInfo->uChrSize <= 1u;
 	}
 
-	/* Fast conservative dependency generation for the ordinary Mode 1/5 BG
+	/* Fast conservative dependency generation for the ordinary Mode 0/1/3/5 BG
 	   line cache.  The previous implementation re-walked every tilemap word
 	   plus every physical CHR tile before *every* cache lookup.  On EE that
 	   made a 95%+ line-cache hit cost about as much as decoding the row.
@@ -172,44 +175,89 @@ struct SnesPPUVramStampT
 	   uConfigKey is an exact/conservative packing of the PPU registers that
 	   define this BG's map/CHR layout (mode, BGxSC and BG12/34NBA). Fine X/Y
 	   are removed because they select pixels inside the same dependency set. */
-	inline __attribute__((always_inline)) Uint32 GetBGLineGeneration(Uint32 iBG, Uint32 uVramState,
-		Uint32 uConfigKey, Uint32 uMode, const SnesBGInfoT *pInfo,
-		const SnesRenderTileT *pTiles, Uint32 nTiles)
-	{
+    /* Probe the same exact row memo without touching tile descriptors.
+       A miss means the caller must fetch descriptors and walk dependencies. */
 #if SNPPU_BG_CACHE_ROWMEMO
-		const Uint32 uMemoState = uVramState & ~((7u << 16) | (7u << 24));
-		/* Keep a tiny direct-mapped set of exact row dependencies per BG.
-		   The old single entry was excellent inside one 8-line tile row but
-		   guaranteed a cold dependency walk at every row transition, again on
-		   every frame. 128 slots reduce collisions across HDMA horizontal windows while exact
-		   epoch/state/config comparisons keep collisions conservative misses. */
-		Uint32 uMemoIndex = 0;
+    static inline Uint32 MemoState(Uint32 state)
+    {
+        return state & ~((7u << 16) | (7u << 24));
+    }
+    static inline Uint32 MemoIndex(Uint32 state, Uint32 config)
+    {
 #if SNPPU_BG_CACHE_ROWMEMO_MULTI
-		uMemoIndex = (uMemoState ^ (uMemoState >> 5) ^
-			(uMemoState >> 10) ^ (uMemoState >> 16) ^ uConfigKey) & (SNPPU_BG_ROWMEMO_SLOTS - 1u);
-#endif
-		LineMemoT *pMemo = &LineMemo[iBG & 3u][uMemoIndex];
-		if (pMemo->uEpoch && pMemo->uState == uMemoState &&
-		    pMemo->uConfig == uConfigKey && pMemo->nTiles == nTiles)
-		{
-			if (pMemo->uEpoch == uEpoch) return pMemo->uStamp;
-			/* Writes outside the entire BG map/CHR region cannot alter
-			   the exact row dependency stamp. Retain the previous exact
-			   stamp, not the coarse region stamp. */
-			if (CanReuseRegion(uMode, pInfo, nTiles) &&
-			    pMemo->uRegionStamp == GetBGGeneration(iBG & 3u, uMode, pInfo))
-			{
-				pMemo->uEpoch = uEpoch;
-				return pMemo->uStamp;
-			}
-		}
-		return GetBGLineGenerationSlow(iBG, uVramState, uConfigKey, uMode,
-			pInfo, pTiles, nTiles, uMemoState, uMemoIndex);
+        return (state ^ (state >> 5) ^ (state >> 10) ^
+                (state >> 16) ^ config) & (SNPPU_BG_ROWMEMO_SLOTS - 1u);
 #else
-		return GetBGLineGenerationSlow(iBG, uVramState, uConfigKey, uMode,
-			pInfo, pTiles, nTiles, 0u, 0u);
+        (void)state; (void)config;
+        return 0;
 #endif
-	}
+    }
+    /* A page write after the memo epoch invalidates its proof. Writes in
+       other pages (even inside the BG's nominal CHR range) cannot change
+       either the tile descriptors or the physical CHR rows used here.
+       Keep this uncommon, per-epoch page walk out of the scanline path. */
+    __attribute__((noinline)) Bool MemoPagesUnchanged(Uint32 pages, Uint32 epoch) const
+    {
+        if (!pages) return FALSE;
+        do
+        {
+            const Uint32 page = 31u - (Uint32)__builtin_clz(pages);
+            if (uPages[page] > epoch) return FALSE;
+            pages ^= 1u << page;
+        } while (pages);
+        return TRUE;
+    }
+    inline __attribute__((always_inline)) Bool TryMemo(Uint32 iBG,
+        Uint32 memoState, Uint32 config, Uint32 mode, const SnesBGInfoT *info,
+        Uint32 nTiles, Uint32 memoIndex, Uint32 &stamp)
+    {
+        LineMemoT &memo = LineMemo[iBG & 3u][memoIndex];
+        if (!memo.uEpoch || memo.uState != memoState ||
+            memo.uConfig != config || memo.nTiles != nTiles)
+            return FALSE;
+        if (memo.uEpoch != uEpoch)
+        {
+            if (!MemoPagesUnchanged(memo.uDependencyPages, memo.uEpoch))
+                return FALSE;
+            memo.uEpoch = uEpoch;
+        }
+        stamp = memo.uStamp;
+        return TRUE;
+    }
+#endif
+    inline __attribute__((always_inline)) Bool TryBGLineGeneration(Uint32 iBG,
+        Uint32 state, Uint32 config, Uint32 mode, const SnesBGInfoT *info,
+        Uint32 nTiles, Uint32 &stamp)
+    {
+#if SNPPU_BG_CACHE_ROWMEMO
+        const Uint32 memoState = MemoState(state);
+        const Uint32 index = MemoIndex(memoState, config);
+        if (!LineMemo[iBG & 3u][index].uDependencyPages) return FALSE;
+        return TryMemo(iBG, memoState, config, mode, info, nTiles, index, stamp);
+#else
+        (void)iBG; (void)state; (void)config; (void)mode;
+        (void)info; (void)nTiles; (void)stamp;
+        return FALSE;
+#endif
+    }
+
+    inline __attribute__((always_inline)) Uint32 GetBGLineGeneration(Uint32 iBG, Uint32 uVramState,
+        Uint32 uConfigKey, Uint32 uMode, const SnesBGInfoT *pInfo,
+        const SnesRenderTileT *pTiles, Uint32 nTiles)
+    {
+#if SNPPU_BG_CACHE_ROWMEMO
+        const Uint32 uMemoState = MemoState(uVramState);
+        const Uint32 uMemoIndex = MemoIndex(uMemoState, uConfigKey);
+        Uint32 stamp;
+        if (TryMemo(iBG, uMemoState, uConfigKey, uMode, pInfo, nTiles, uMemoIndex, stamp))
+            return stamp;
+        return GetBGLineGenerationSlow(iBG, uVramState, uConfigKey, uMode,
+            pInfo, pTiles, nTiles, uMemoState, uMemoIndex);
+#else
+        return GetBGLineGenerationSlow(iBG, uVramState, uConfigKey, uMode,
+            pInfo, pTiles, nTiles, 0u, 0u);
+#endif
+    }
 
 	/* Cold path. Correctness rules are unchanged from faststamp-v3; keeping
 	   the large dependency walk out of the wrapper lets GCC inline the common
@@ -226,9 +274,12 @@ struct SnesPPUVramStampT
 			{0x0000, 0x0400, 0x0800, 0x0C00}
 		};
 		Uint32 uStamp = 0;
+#if SNPPU_BG_CACHE_ROWMEMO
+        Uint32 dependencyPages = 0;
+#endif
 
 		Uint32 uAddr = uVramState & 0x0FFFu;
-		Uint32 nMapWords = (uMode == 1u && pInfo->uChrSize)
+		Uint32 nMapWords = ((uMode == 0u || uMode == 1u || uMode == 3u) && pInfo->uChrSize)
 			? ((nTiles + 1u) >> 1) : nTiles;
 		while (nMapWords)
 		{
@@ -238,6 +289,9 @@ struct SnesPPUVramStampT
 				(uAddr & 0x03FFu)) & 0x7FFFu;
 			Uint32 uChunkStamp = uChunks32[uPhysical >> 5];
 			if (uChunkStamp > uStamp) uStamp = uChunkStamp;
+#if SNPPU_BG_CACHE_ROWMEMO
+            dependencyPages |= 1u << (uPhysical >> 10);
+#endif
 
 			Uint32 nStep = 32u - (uAddr & 0x1Fu);
 			if (nStep > nMapWords) nStep = nMapWords;
@@ -272,6 +326,9 @@ struct SnesPPUVramStampT
 				{
 					const Uint32 uChunkStamp = uChunks32[uChunk];
 					if (uChunkStamp > uStamp) uStamp = uChunkStamp;
+#if SNPPU_BG_CACHE_ROWMEMO
+                    dependencyPages |= 1u << (uChunk >> 5);
+#endif
 					uLastChunk = uChunk;
 				}
 			}
@@ -292,6 +349,9 @@ struct SnesPPUVramStampT
 				{
 					const Uint32 uChunkStamp = uChunks32[uChunk];
 					if (uChunkStamp > uStamp) uStamp = uChunkStamp;
+#if SNPPU_BG_CACHE_ROWMEMO
+                    dependencyPages |= 1u << (uChunk >> 5);
+#endif
 					uLastChunk = uChunk;
 				}
 			}
@@ -304,8 +364,8 @@ struct SnesPPUVramStampT
 		pMemo->uConfig = uConfigKey;
 		pMemo->uStamp = uStamp;
 		pMemo->nTiles = nTiles;
-		pMemo->uRegionStamp = CanReuseRegion(uMode, pInfo, nTiles) ?
-			GetBGGeneration(iBG & 3u, uMode, pInfo) : 0u;
+        pMemo->uDependencyPages = CanReuseRegion(uMode, pInfo, nTiles) ?
+            dependencyPages : 0u;
 #else
 		(void)iBG;
 		(void)uConfigKey;

@@ -81,6 +81,31 @@ SNGSU_CACHED_BLOCKS ?= 1
 ifeq ($(filter $(SNGSU_CACHED_BLOCKS),0 1),)
 $(error SNGSU_CACHED_BLOCKS must be 0 or 1)
 endif
+# Experimental register-span backend: off until native EE A/B validates it.
+SNGSU_REGISTER_SPAN ?= 0
+ifneq ($(filter 0 1,$(SNGSU_REGISTER_SPAN)),$(SNGSU_REGISTER_SPAN))
+$(error SNGSU_REGISTER_SPAN must be 0 or 1)
+endif
+# GSU -> R5900 native block backend. CI enables it first in diag1
+# while retaining release and diag2 as stable/reference builds.
+SNGSU_JIT ?= 0
+ifeq ($(filter $(SNGSU_JIT),0 1),)
+$(error SNGSU_JIT must be 0 or 1)
+endif
+# Native MMI store experiment; default scalar until hardware A/B.
+SNGSU_MMI_STORE ?= 0
+ifneq ($(filter 0 1,$(SNGSU_MMI_STORE)),$(SNGSU_MMI_STORE))
+$(error SNGSU_MMI_STORE must be 0 or 1)
+endif
+# Localized compiler experiment: preserve the normal safety flags and
+# leave every other translation unit at its established optimization level.
+SNGSU_OPT_LEVEL ?= 2
+ifneq ($(words $(SNGSU_OPT_LEVEL)),1)
+$(error SNGSU_OPT_LEVEL must be 2 or 3)
+endif
+ifneq ($(filter 2 3,$(SNGSU_OPT_LEVEL)),$(SNGSU_OPT_LEVEL))
+$(error SNGSU_OPT_LEVEL must be 2 or 3)
+endif
 SNES_DIAGNOSTICS ?= 0
 ifneq ($(filter 0 1 2,$(SNES_DIAGNOSTICS)),$(SNES_DIAGNOSTICS))
 $(error SNES_DIAGNOSTICS must be 0, 1 or 2)
@@ -102,9 +127,9 @@ endif
 SNES_DIAG_ENABLED := $(if $(filter-out 0,$(SNES_DIAGNOSTICS)),1,0)
 SNES_DIAG_DEEP := $(if $(filter 2,$(SNES_DIAGNOSTICS)),1,0)
 
-# Optional timing is controlled in Configurations and off at startup.
-# Deep diagnostic builds retain their separate compile-time probes.
-SNES_TARGET_PROFILE ?= $(if $(filter 0,$(SNES_DIAGNOSTICS)),1,0)
+# Keep normal release builds free of timing instrumentation as well as logs.
+# Opt in explicitly to the timing HUD; deep diagnostics remain separate.
+SNES_TARGET_PROFILE ?= 0
 ifneq ($(filter 0 1,$(SNES_TARGET_PROFILE)),$(SNES_TARGET_PROFILE))
 $(error SNES_TARGET_PROFILE must be 0 or 1)
 endif
@@ -126,6 +151,16 @@ SNES_BG_CACHE ?= 1
 # Per-mode A/B switches. Mode 1 is the common path; Mode 5 keeps the decoded
 # main/sub pair where avoiding the hires decoder is usually more valuable.
 SNES_BG_CACHE_MODE1 ?= 1
+# Experimental early probe regressed target race cadence; opt in for A/B.
+SNES_BG_CACHE_EARLY_MODE1 ?= 0
+# Exact normal-line memo bypass in Mode 0/3; keep Mode 1 independent.
+SNES_BG_CACHE_EARLY_MODE03 ?= 1
+ifneq ($(filter 0 1,$(SNES_BG_CACHE_EARLY_MODE03)),$(SNES_BG_CACHE_EARLY_MODE03))
+$(error SNES_BG_CACHE_EARLY_MODE03 must be 0 or 1)
+endif
+ifneq ($(filter 0 1,$(SNES_BG_CACHE_EARLY_MODE1)),$(SNES_BG_CACHE_EARLY_MODE1))
+$(error SNES_BG_CACHE_EARLY_MODE1 must be 0 or 1)
+endif
 SNES_BG_CACHE_MODE5 ?= 1
 # Mode 2 line cache: independent ordinary-BG bisect switch.
 SNES_BG_CACHE_OPT ?= 1
@@ -155,6 +190,11 @@ SNES_WINDOW_MASK_CACHE ?= 1
 # Reuse the GS 3-plane color-math attribute expansion when the exact three
 # resolved color masks for a scanline repeat.
 SNES_COLORMATH_ATTR_CACHE ?= 1
+# Renderer-owned 2 KiB palette LUTs in scratchpad; 0 keeps the EE RAM path.
+SNES_GS_SCRATCH_LUT ?= 1
+ifneq ($(filter 0 1,$(SNES_GS_SCRATCH_LUT)),$(SNES_GS_SCRATCH_LUT))
+$(error SNES_GS_SCRATCH_LUT must be 0 or 1)
+endif
 # Iterate only programmed HDMA channels instead of scanning all eight twice per line.
 SNES_HDMA_ACTIVE_LIST ?= 1
 # 512 rows raises the combined graphics caches from 1.87 to 3.02 MiB.
@@ -197,6 +237,33 @@ CHARSET_FLAGS := -finput-charset=UTF-8 -fexec-charset=UTF-8
 include src/third_party/mesence/mesence_sources.mk
 NES_SOURCES := $(MESENCE_CORE_SOURCES) src/nes/mesence/mesence_bridge.cpp src/nes/frontend/nessystem.cpp
 
+# Experimental MMI voice mixer; keep the scalar path available for A/B.
+SNES_SPC_VOICE_MMI ?= 1
+ifneq ($(words $(SNES_SPC_VOICE_MMI)),1)
+$(error SNES_SPC_VOICE_MMI must be one value: 0 or 1)
+endif
+ifneq ($(filter 0 1,$(SNES_SPC_VOICE_MMI)),$(SNES_SPC_VOICE_MMI))
+$(error SNES_SPC_VOICE_MMI must be 0 or 1)
+endif
+
+# Full eight-tap FIR backend; one-tap and short blocks remain scalar.
+SNES_SPC_FIR_MMI ?= 1
+ifneq ($(words $(SNES_SPC_FIR_MMI)),1)
+$(error SNES_SPC_FIR_MMI must be one value: 0 or 1)
+endif
+ifneq ($(filter 0 1,$(SNES_SPC_FIR_MMI)),$(SNES_SPC_FIR_MMI))
+$(error SNES_SPC_FIR_MMI must be 0 or 1)
+endif
+
+# Exact BRR cache; keep uncached decoding available for cold-stream A/B.
+SNES_SPC_BRR_CACHE ?= 1
+ifneq ($(words $(SNES_SPC_BRR_CACHE)),1)
+$(error SNES_SPC_BRR_CACHE must be one value: 0 or 1)
+endif
+ifneq ($(filter 0 1,$(SNES_SPC_BRR_CACHE)),$(SNES_SPC_BRR_CACHE))
+$(error SNES_SPC_BRR_CACHE must be 0 or 1)
+endif
+
 # Experimental output comparison. The SNES mixer/resampler is shared.
 AUDIO_BACKEND ?= rfauds2
 ifeq ($(AUDIO_BACKEND),rfauds2)
@@ -217,8 +284,8 @@ endif
 
 CFLAGS := -G0 -O2 -Wall $(CONSERVATIVE_FLAGS) $(CHARSET_FLAGS) \
 	-D_EE -DPS2 -DLSB_FIRST -DALIGN_DWORD -DCODE_PLATFORM=3 \
-	-DSNGSU_CACHED_BLOCKS=$(SNGSU_CACHED_BLOCKS) -DSNDBG_LOG=$(SNES_DIAG_ENABLED) -DSNDBG_DEEP=$(SNES_DIAG_DEEP) -DSNES_VU0_SHADOW=$(SNES_VU0_SHADOW) \
-	-DSNES_TARGET_PROFILE=$(SNES_TARGET_PROFILE) -DAUDIO_RFAUDS2=$(AUDIO_RFAUDS2) -DPS2_BOOT_RECOVERY=$(PS2_BOOT_RECOVERY) \
+	-DSNGSU_CACHED_BLOCKS=$(SNGSU_CACHED_BLOCKS) -DSNGSU_REGISTER_SPAN=$(SNGSU_REGISTER_SPAN) -DSNGSU_JIT=$(SNGSU_JIT) -DSNGSU_MMI_STORE=$(SNGSU_MMI_STORE) -DSNDBG_LOG=$(SNES_DIAG_ENABLED) -DSNDBG_DEEP=$(SNES_DIAG_DEEP) -DSNES_VU0_SHADOW=$(SNES_VU0_SHADOW) \
+	-DSNES_TARGET_PROFILE=$(SNES_TARGET_PROFILE) -DAUDIO_RFAUDS2=$(AUDIO_RFAUDS2) -DSNSPCDSP_VOICE_MMI=$(SNES_SPC_VOICE_MMI) -DSNSPCDSP_FIR_MMI=$(SNES_SPC_FIR_MMI) -DSNSPCDSP_BRR_CACHE=$(SNES_SPC_BRR_CACHE) -DPS2_BOOT_RECOVERY=$(PS2_BOOT_RECOVERY) \
 	-DSNPPU_OBJ_CACHE=$(SNES_OBJ_CACHE) \
 	-DSNPPU_OBJ_SKIP_EMPTY=$(SNES_OBJ_SKIP_EMPTY) \
 	-DSNPPU_OBJ_DENSE_COPY=$(SNES_OBJ_DENSE_COPY) \
@@ -226,19 +293,21 @@ CFLAGS := -G0 -O2 -Wall $(CONSERVATIVE_FLAGS) $(CHARSET_FLAGS) \
 	-DSNPPU_BG_CHR_REPEAT_FINAL=$(SNES_BG_CHR_REPEAT_FINAL) \
 	-DSNPPU_BG_CACHE=$(SNES_BG_CACHE) -DSNPPU_BG_LINE_CACHE_LINES=$(SNES_BG_CACHE_LINES) \
 	-DSNPPU_BG_CACHE_MODE1=$(SNES_BG_CACHE_MODE1) -DSNPPU_BG_CACHE_MODE5=$(SNES_BG_CACHE_MODE5) \
+	-DSNPPU_BG_CACHE_EARLY_MODE1=$(SNES_BG_CACHE_EARLY_MODE1) -DSNPPU_BG_CACHE_EARLY_MODE03=$(SNES_BG_CACHE_EARLY_MODE03) \
 	-DSNPPU_BG_CACHE_OPT=$(SNES_BG_CACHE_OPT) -DSNPPU_BG_CACHE_MODE2_NORMAL=$(SNES_BG_CACHE_MODE2_NORMAL) \
 	-DSNPPU_BG_CACHE_ROWMEMO=$(SNES_BG_CACHE_ROWMEMO) -DSNPPU_BG_CACHE_ROWMEMO_MULTI=$(SNES_BG_CACHE_ROWMEMO_MULTI) -DSNPPU_BG_CACHE_PACKED_KEY=$(SNES_BG_CACHE_PACKED_KEY) -DSNPPU_BG_CACHE_MOSAIC=$(SNES_BG_CACHE_MOSAIC) \
 	-DSNPPU_BG_CACHE_MASKCLASS=$(SNES_BG_CACHE_MASKCLASS) -DSNPPU_BG_CACHE_FAST_COPY=$(SNES_BG_CACHE_FAST_COPY) -DSNPPU_BG_CACHE_FAST_STAMP=$(SNES_BG_CACHE_FAST_STAMP) \
 	-DSNPPU_BG_COMPOSE_MASKCLASS=$(SNES_BG_COMPOSE_MASKCLASS) \
 	-DSNPPU_WINDOW_MASK_CACHE=$(SNES_WINDOW_MASK_CACHE) -DSNPPU_COLORMATH_ATTR_CACHE=$(SNES_COLORMATH_ATTR_CACHE) \
+	-DSNPPU_GS_SCRATCH_LUT=$(SNES_GS_SCRATCH_LUT) \
 	-DSNESDMAC_HDMA_ACTIVE_LIST=$(SNES_HDMA_ACTIVE_LIST) \
 	-DSNESTICLE_SAFE_FRAMESKIP=$(SNES_SAFE_FRAMESKIP) \
 	-DSNESTICLE_MAX_CATCHUP_FRAMES=$(SNES_MAX_CATCHUP_FRAMES)
 
 CXXFLAGS := -G0 -O2 -Wall $(CONSERVATIVE_FLAGS) -Wno-narrowing -Wno-overflow -fno-exceptions -fno-rtti -fpermissive $(CHARSET_FLAGS) \
 	-D_EE -DPS2 -DLSB_FIRST -DALIGN_DWORD -DCODE_PLATFORM=3 \
-	-DSNGSU_CACHED_BLOCKS=$(SNGSU_CACHED_BLOCKS) -DSNDBG_LOG=$(SNES_DIAG_ENABLED) -DSNDBG_DEEP=$(SNES_DIAG_DEEP) -DSNES_VU0_SHADOW=$(SNES_VU0_SHADOW) \
-	-DSNES_TARGET_PROFILE=$(SNES_TARGET_PROFILE) -DAUDIO_RFAUDS2=$(AUDIO_RFAUDS2) -DPS2_BOOT_RECOVERY=$(PS2_BOOT_RECOVERY) \
+	-DSNGSU_CACHED_BLOCKS=$(SNGSU_CACHED_BLOCKS) -DSNGSU_REGISTER_SPAN=$(SNGSU_REGISTER_SPAN) -DSNGSU_JIT=$(SNGSU_JIT) -DSNGSU_MMI_STORE=$(SNGSU_MMI_STORE) -DSNDBG_LOG=$(SNES_DIAG_ENABLED) -DSNDBG_DEEP=$(SNES_DIAG_DEEP) -DSNES_VU0_SHADOW=$(SNES_VU0_SHADOW) \
+	-DSNES_TARGET_PROFILE=$(SNES_TARGET_PROFILE) -DAUDIO_RFAUDS2=$(AUDIO_RFAUDS2) -DSNSPCDSP_VOICE_MMI=$(SNES_SPC_VOICE_MMI) -DSNSPCDSP_FIR_MMI=$(SNES_SPC_FIR_MMI) -DSNSPCDSP_BRR_CACHE=$(SNES_SPC_BRR_CACHE) -DPS2_BOOT_RECOVERY=$(PS2_BOOT_RECOVERY) \
 	-DSNPPU_OBJ_CACHE=$(SNES_OBJ_CACHE) \
 	-DSNPPU_OBJ_SKIP_EMPTY=$(SNES_OBJ_SKIP_EMPTY) \
 	-DSNPPU_OBJ_DENSE_COPY=$(SNES_OBJ_DENSE_COPY) \
@@ -246,11 +315,13 @@ CXXFLAGS := -G0 -O2 -Wall $(CONSERVATIVE_FLAGS) -Wno-narrowing -Wno-overflow -fn
 	-DSNPPU_BG_CHR_REPEAT_FINAL=$(SNES_BG_CHR_REPEAT_FINAL) \
 	-DSNPPU_BG_CACHE=$(SNES_BG_CACHE) -DSNPPU_BG_LINE_CACHE_LINES=$(SNES_BG_CACHE_LINES) \
 	-DSNPPU_BG_CACHE_MODE1=$(SNES_BG_CACHE_MODE1) -DSNPPU_BG_CACHE_MODE5=$(SNES_BG_CACHE_MODE5) \
+	-DSNPPU_BG_CACHE_EARLY_MODE1=$(SNES_BG_CACHE_EARLY_MODE1) -DSNPPU_BG_CACHE_EARLY_MODE03=$(SNES_BG_CACHE_EARLY_MODE03) \
 	-DSNPPU_BG_CACHE_OPT=$(SNES_BG_CACHE_OPT) -DSNPPU_BG_CACHE_MODE2_NORMAL=$(SNES_BG_CACHE_MODE2_NORMAL) \
 	-DSNPPU_BG_CACHE_ROWMEMO=$(SNES_BG_CACHE_ROWMEMO) -DSNPPU_BG_CACHE_ROWMEMO_MULTI=$(SNES_BG_CACHE_ROWMEMO_MULTI) -DSNPPU_BG_CACHE_PACKED_KEY=$(SNES_BG_CACHE_PACKED_KEY) -DSNPPU_BG_CACHE_MOSAIC=$(SNES_BG_CACHE_MOSAIC) \
 	-DSNPPU_BG_CACHE_MASKCLASS=$(SNES_BG_CACHE_MASKCLASS) -DSNPPU_BG_CACHE_FAST_COPY=$(SNES_BG_CACHE_FAST_COPY) -DSNPPU_BG_CACHE_FAST_STAMP=$(SNES_BG_CACHE_FAST_STAMP) \
 	-DSNPPU_BG_COMPOSE_MASKCLASS=$(SNES_BG_COMPOSE_MASKCLASS) \
 	-DSNPPU_WINDOW_MASK_CACHE=$(SNES_WINDOW_MASK_CACHE) -DSNPPU_COLORMATH_ATTR_CACHE=$(SNES_COLORMATH_ATTR_CACHE) \
+	-DSNPPU_GS_SCRATCH_LUT=$(SNES_GS_SCRATCH_LUT) \
 	-DSNESDMAC_HDMA_ACTIVE_LIST=$(SNES_HDMA_ACTIVE_LIST) \
 	-DSNESTICLE_SAFE_FRAMESKIP=$(SNES_SAFE_FRAMESKIP) \
 	-DSNESTICLE_MAX_CATCHUP_FRAMES=$(SNES_MAX_CATCHUP_FRAMES)
@@ -517,6 +588,7 @@ SRCS := \
 	src/snes/core/sndsp1.cpp \
 	src/snes/core/sndsp2.cpp \
 	src/snes/core/sndsp4.cpp \
+	src/snes/core/dsp4/Dsp4.cpp \
 	src/snes/core/sngsu.cpp \
 	src/snes/core/snsa1.cpp \
 	src/snes/core/snobc1.cpp \
@@ -741,7 +813,7 @@ FORCE_COMPILE_MODE:
 
 $(BUILD_CONFIG_FILE): FORCE_COMPILE_MODE | $(OBJ_DIR)
 	@mkdir -p "$(BUILD_META_DIR)"; \
-	mode='CC=$(EE_CC) CXX=$(EE_CXX) APP_VERSION=$(APP_VERSION) CFLAGS=$(CFLAGS) CXXFLAGS=$(CXXFLAGS) INCS=$(INCS) LIBDIRS=$(LIBDIRS) LIBS=$(LIBS) SRCS=$(SRCS) MESENCE_FLAGS=$(MESENCE_FLAGS) DEPFLAGS=$(DEPFLAGS)'; \
+	mode='CC=$(EE_CC) CXX=$(EE_CXX) SNGSU_OPT_LEVEL=$(SNGSU_OPT_LEVEL) APP_VERSION=$(APP_VERSION) CFLAGS=$(CFLAGS) CXXFLAGS=$(CXXFLAGS) INCS=$(INCS) LIBDIRS=$(LIBDIRS) LIBS=$(LIBS) SRCS=$(SRCS) MESENCE_FLAGS=$(MESENCE_FLAGS) DEPFLAGS=$(DEPFLAGS)'; \
 	if [ ! -f "$@" ] || [ "$$(cat "$@")" != "$$mode" ]; then \
 		printf '%s\n' "$$mode" > "$@"; \
 	fi
@@ -1372,6 +1444,10 @@ iso-build-image:
 
 # ---- /ISO ----
 
+# Keep the SuperFX optimization level isolated from the rest of the emulator.
+$(OBJ_DIR)/snes/core/sngsu.o: src/snes/core/sngsu.cpp | $(OBJ_DIR)
+	$(call RUN_COMPILE,CXX,$<,$(COMPILER_LAUNCHER) $(EE_CXX) $(CXXFLAGS) $(DEPFLAGS) -O$(SNGSU_OPT_LEVEL) $(INCS) -c "$<" -o "$@")
+
 # GCC 15.2 -O2 corrompe asm 128-bit do _MixChannel (audio direito quebrado).
 # Fix do hugorsgarcia/PS2SNESticle (PORTING.md Bug 7).
 $(OBJ_DIR)/snes/apu/snspcmix.o: src/snes/apu/snspcmix.cpp | $(OBJ_DIR)
@@ -1444,6 +1520,9 @@ help:
 	printf "  SNES_DIAGNOSTICS=1           Universal low-overhead SNES diagnostic report\n"; \
 	printf "  SNES_DIAGNOSTICS=2           Automatic deep PPU/DMA/chip capture\n"; \
 	printf "  SNES_TARGET_PROFILE=1        Coarse target timing HUD (diagnostics=0)\n"; \
+	printf "  SNES_SPC_VOICE_MMI=0         Use the scalar S-DSP voice mixer for A/B\n"; \
+	printf "  SNES_SPC_BRR_CACHE=0         Decode each BRR block without cache for A/B\n"; \
+	printf "  SNES_SPC_FIR_MMI=0           Use scalar full-eight-tap FIR for A/B\n"; \
 	printf "  SNES_OBJ_CACHE=0             Disable OBJ 4bpp CHR cache for A/B tests\n"; \
 	printf "  SNES_OBJ_SKIP_EMPTY=0        Disable transparent OBJ compaction for A/B tests\n"; \
 	printf "  SNES_OBJ_DENSE_COPY=0        Disable full-row OBJ memcpy fast path for A/B tests\n"; \
@@ -1451,6 +1530,8 @@ help:
 	printf "  SNES_BG_CHR_REPEAT_FINAL=0   Disable final repeated-CHR row reuse for A/B\n"; \
 	printf "  SNES_BG_CACHE=0              Disable decoded BG/hires line caches for A/B\n"; \
 	printf "  SNES_BG_CACHE_MODE1=0        Disable Mode 1 decoded line cache only\n"; \
+	printf "  SNES_BG_CACHE_EARLY_MODE03=0 Disable pre-map Mode 0/3 line probe for A/B\n"; \
+	printf "  SNES_BG_CACHE_EARLY_MODE1=1  Enable experimental pre-map Mode 1 line probe for A/B\n"; \
 	printf "  SNES_BG_CACHE_MODE5=0        Disable Mode 5 decoded line cache only\n"; \
 	printf "  SNES_BG_CACHE_OPT=0          Disable Mode 2 decoded line cache\n"; \
 	printf "  SNES_BG_CACHE_MODE2_NORMAL=0 Disable ordinary Mode 2 cache, keep OPT\n"; \
@@ -1464,6 +1545,7 @@ help:
 	printf "  SNES_BG_COMPOSE_MASKCLASS=0  Disable mask-class BG composition shortcuts for A/B\n"; \
 	printf "  SNES_WINDOW_MASK_CACHE=0      Disable per-line window-mask cache for A/B\n"; \
 	printf "  SNES_COLORMATH_ATTR_CACHE=0   Disable GS color-attribute cache for A/B\n"; \
+	printf "  SNES_GS_SCRATCH_LUT=0         Keep GS palette LUTs in EE RAM for A/B\n"; \
 	printf "  SNES_HDMA_ACTIVE_LIST=0       Disable compact HDMA channel iteration for A/B\n"; \
 	printf "  SNES_SAFE_FRAMESKIP=0        Disable missed-VBlank video recovery for A/B\n"; \
 	printf "  SNES_MAX_CATCHUP_FRAMES=3    Maximum hidden catch-up frames per presentation\n"; \

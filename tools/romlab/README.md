@@ -50,10 +50,13 @@ O script também permite builds A/B sem mudar o fonte:
 
 ```sh
 ROMLAB_DIAGNOSTICS=1 ROMLAB_BUILD_TAG=diag ./tools/romlab/build.sh
+ROMLAB_TARGET_PROFILE=1 ROMLAB_BUILD_TAG=profile ./tools/romlab/build.sh
 ROMLAB_BG_CACHE=0 ROMLAB_BUILD_TAG=bg-off ./tools/romlab/build.sh
 ROMLAB_BG_CHR_CACHE=0 ROMLAB_BUILD_TAG=chr-off ./tools/romlab/build.sh
 ROMLAB_OBJ_CACHE=0 ROMLAB_BUILD_TAG=obj-off ./tools/romlab/build.sh
 ```
+
+`ROMLAB_TARGET_PROFILE=1` compila a instrumentação opcional do HUD (desligada em runtime por padrão) para comparações de estado; exige `ROMLAB_DIAGNOSTICS=0`. O build padrão não inclui o perfil.
 
 `ROMLAB_DIAGNOSTICS` aceita `0`, `1` ou `2`; o nível 2 ativa a captura
 profunda. Os três caches aceitam `0` ou `1`. `ROMLAB_BUILD_TAG` conserva cada
@@ -164,3 +167,51 @@ mais forte.
 
 ROMs, SRAMs e saves de usuário devem permanecer fora do Git. O ROM Lab não
 envia esses arquivos para nenhum serviço.
+
+### DSP-4 cartridges
+
+DSP-4 supports running from reset, optional `--sram`, `--input`,
+`--verify-determinism`, `--state`, and `--checkpoint`. The versioned DSP4
+blob is stored in unused SRAM-snapshot space, preserving the existing
+state size and bank format. Old incomplete DSP-4 snapshots are rejected.
+Frame state hashes now cover the internal DSP-4 state as well; debug
+dumps contain a restorable `.state`, framebuffer and opcode trace.
+
+### CPU: polling de WRAM
+
+O caminho rápido da CPU principal reconhece apenas `BIT abs` seguido de
+`BEQ/BNE` de volta ao BIT, em ROM diretamente mapeada, lendo WRAM privada.
+Não se aplica a SA-1, SuperFX, MMIO ou SRAM. Preserva os ciclos e deixa
+uma iteração real antes de qualquer evento do scheduler. O trace mantém a
+contagem e a ordem das instruções emuladas mesmo quando o trabalho repetido
+é eliminado. A linha `[snes-cpu-wram-poll] iterations=N` no DIAG1 informa
+quantas iterações (duas instruções cada) foram eliminadas na janela.
+
+Para comparar a mesma cena com o caminho desligado:
+
+```sh
+ROMLAB_DISABLE_WRAM_POLL=1 ./tools/romlab/romlab run --rom jogo.sfc \
+  --state cena.state --frames 1200 --trace antes.jsonl
+./tools/romlab/romlab run --rom jogo.sfc \
+  --state cena.state --frames 1200 --reference antes.jsonl
+```
+
+O self-test cobre modos de 8/16 bits, FastROM, páginas, entrada pelo branch,
+NMI que altera a flag, branch não tomado e exclusão de MMIO.
+
+### CPU: callbacks de memória de 16 bits
+
+No backend R5900 comum (sem SA-1), uma leitura/escrita de 16 bits em
+uma página com trap de memória agora salva e restaura o contexto da CPU
+uma vez, em vez de duas. Os dois bytes ainda são transações independentes:
+cada um debita seus ciclos, consulta o mapa e atualiza o open bus. Uma
+mudança de mapa ou abort no primeiro byte não impede o segundo.
+Transferências que cruzam páginas e a arbitragem SA-1 mantêm o caminho
+anterior.
+
+O ROM Lab executa os mesmos helpers no interpretador C e permite A/B
+com `ROMLAB_DISABLE_PLAIN_WORDS=1`. O self-test verifica 16 casos de
+leitura/escrita, cruzamento de página, remapeamento e abort. No emulog
+DIAG1, `[snes-cpu-word-trap] reads=N writes=N` conta as palavras atendidas
+pelos helpers, não os bytes. A redução real no tempo do EE deve ser
+medida no hardware.

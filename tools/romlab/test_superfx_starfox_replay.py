@@ -51,6 +51,33 @@ def check_motion_report(log, expected):
     assert direction_work == work, (direction_work, work)
 
 
+def report_jit(log):
+    stats = [list(map(int, x)) for x in re.findall(
+        r"\[snes-gsu-jit\] enabled=(\d+) runs=(\d+) retired=(\d+) compiled=(\d+) misses=(\d+) rejected=(\d+) emitted-words=(\d+)", log)]
+    if not stats or not any(x[0] for x in stats):
+        return
+    runs, retired, compiled, misses, rejected, words = [sum(x[i] for x in stats) for i in range(1, 7)]
+    total = sum(map(int, re.findall(r"\[snes-gsu-work\] retired=(\d+)", log)))
+    assert 0 < retired <= total and runs > 0
+    print(f"JIT: blocks={runs} retired={retired}/{total} ({100*retired/max(total,1):.2f}%) compiled={compiled} misses={misses} rejected={rejected} words={words}", flush=True)
+    paths = [list(map(int, x)) for x in re.findall(
+        r"\[snes-gsu-jit-dispatch\] hot=(\d+) cold=(\d+) throttled=(\d+) repeat-runs=(\d+) repeat-extra-ops=(\d+)", log)]
+    probes = sum(map(int, re.findall(r"\[snes-gsu-jit-cost\] probes=(\d+)", log)))
+    if paths:
+        hot, cold, throttled, repeats, extra = map(sum, zip(*paths))
+        assert hot <= runs and repeats <= runs and extra <= retired
+        assert hot + cold + throttled <= probes
+        print(f"JIT dispatch: probes={probes} hot={hot} cold={cold} throttled={throttled} repeat-runs={repeats} repeat-extra-ops={extra}", flush=True)
+    else:
+        print(f"JIT dispatch: probes={probes}", flush=True)
+    memory = [list(map(int, x)) for x in re.findall(
+        r"\[snes-gsu-jit-memory\] ram-runs=(\d+) pending-runs=(\d+) plot-runs=(\d+) plot-refused=(\d+) cached-proof-hits=(\d+)", log)]
+    if memory:
+        ram, pending, plot, refused, cached = map(sum, zip(*memory))
+        assert pending <= ram <= runs and plot <= runs and cached <= probes
+        print(f"JIT memory: ram={ram} pending={pending} plot={plot} refused={refused} cached-proof={cached}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
@@ -76,9 +103,10 @@ def main():
         state = root / "corneria.state"
         run(args.before, args.rom, "--input", boot, "--frames", 7500,
             "--trace", old, "--checkpoint", state)
-        run(args.after, args.rom, "--input", boot, "--frames", 7500, "--trace", new)
+        bootlog = run(args.after, args.rom, "--input", boot, "--frames", 7500, "--trace", new)
         compare(old, new, 7500)
         print("Boot/Campaign: 7500 matching checkpoints", flush=True)
+        report_jit(bootlog)
         for mode in ("neutral","move"):
             movie = root / f"{mode}.input"
             movie.write_text("0 NONE\n" + ("".join(
@@ -91,6 +119,7 @@ def main():
             check_motion_report(log, [60,1140] if mode == "move" else [1200,0])
             compare(old, new, 1200)
             print(f"Corneria {mode}: 1200 matching checkpoints", flush=True)
+            report_jit(log)
             if args.bench:
                 times = [[], []]
                 for i in range(7):

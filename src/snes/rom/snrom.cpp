@@ -9,6 +9,7 @@
 #include <string.h>
 #include "types.h"
 #include "snrom.h"
+#include "snsufami.h"
 #include "dataio.h"
 #include "sndbglog.h"
 
@@ -340,7 +341,7 @@ static Int32 _SNRomHeaderScore(const Uint8 *pRom, Uint32 uRomBytes,
 
 	uMapLow = pCartInfo->RomMakeup & 0x0F;
 	if ((bLoHeader && (uMapLow == 0 || uMapLow == 2 || uMapLow == 3)) ||
-	    (!bLoHeader && (uMapLow == 1 || uMapLow == 5)))
+	    (!bLoHeader && (uMapLow == 1 || uMapLow == 5 || uMapLow == 0xA)))
 		nScore += 4;
 
 	if (pCartInfo->RomType < 0x08) nScore++;
@@ -363,7 +364,7 @@ static Int32 _SNRomHeaderScore(const Uint8 *pRom, Uint32 uRomBytes,
 	    (((pCartInfo->RomMakeup & 0xF0) != 0x20 &&
 	      (pCartInfo->RomMakeup & 0xF0) != 0x30) ||
 	     (bLoHeader ? !(uMapLow == 0 || uMapLow == 2 || uMapLow == 3)
-	                : !(uMapLow == 1 || uMapLow == 5)) ||
+	                : !(uMapLow == 1 || uMapLow == 5 || uMapLow == 0xA)) ||
 	     nPrintable < 16 || pCartInfo->RomSize >= 0x10 ||
 	     pCartInfo->SRAMSize > 8 || pCartInfo->Country >= 14))
 		return -1000;
@@ -690,9 +691,30 @@ void SnesRom::SetCartInfo(SNRomInfoT *pCartInfo)
 		case 227:
 			m_Flags		 = SNROM_FLAG_ROM | SNROM_FLAG_RAM | SNROM_FLAG_GAMEBOY;
 			break;
-		case 246:
-			m_Flags		 = SNROM_FLAG_ROM | SNROM_FLAG_DSP2;
+		case 0xF6:
+			// SETA uPD96050 carts: 8 Mbit racing / 4 Mbit shogi.
+			// Both have 4 KiB of battery-backed data RAM inside the chip.
+			m_Flags = SNROM_FLAG_ROM | SNROM_FLAG_SAVERAM |
+			    (pCartInfo->RomSize == 0x09 ? SNROM_FLAG_ST011 : SNROM_FLAG_ST010);
+			m_uSRAMSize = 32; // kilobits, irrespective of the header RAM field
 			break;
+		case 0xF5:
+			// Extended chipset byte at FFBF distinguishes ST018 from SPC7110.
+			if (((const Uint8 *)pCartInfo)[-1] == 0x02)
+				m_Flags = SNROM_FLAG_ROM | SNROM_FLAG_SAVERAM | SNROM_FLAG_ST018;
+            // SPC7110 program ROM occupies the first MiB, even on 5 MiB carts.
+            if (m_Flags & SNROM_FLAG_ST018) break;
+            [[fallthrough]];
+        case 0xF9:
+            if ((pCartInfo->RomMakeup & 0x0f) == 0x0a &&
+                ((const Uint8 *)pCartInfo)[-1] == 0 &&
+                (m_uRomBytes == 0x200000 || m_uRomBytes == 0x300000 || m_uRomBytes == 0x500000)) {
+                m_eMapping = SNROM_MAPPING_HIROM;
+                m_Flags = SNROM_FLAG_ROM | SNROM_FLAG_SAVERAM | SNROM_FLAG_SPC7110;
+                if (pCartInfo->RomType == 0xf9) m_Flags |= SNROM_FLAG_SPC7110_RTC;
+                m_uSRAMSize = 64;
+            }
+            break;
 		}
 
 		// O byte RomType nao distingue a variante do DSP (1/2/3/4): todos
@@ -1016,6 +1038,36 @@ Emu::Rom::LoadErrorE SnesRom::LoadRom(CDataIO *pFileIO, Uint8 *pBuffer, Uint32 n
 		}
 	}
 
+    // Normalized Sufami images: mirrored BIOS in first MiB, slots A/B
+    // in the following MiB windows. Accept historical 1.5/2/3 MiB dumps.
+    if(SNSufami::Bios(m_pRomData,m_uRomBytes)){
+        m_eMapping=SNROM_MAPPING_SUFAMI;
+        m_Flags=SNROM_FLAG_ROM|SNROM_FLAG_SUFAMI;
+        const unsigned a=GetSufamiROM(0), b=GetSufamiROM(1);
+        if((m_uRomBytes>SNSufami::BiosBytes && !a && m_uRomBytes!=SNSufami::MiB)||
+           (m_uRomBytes>2*SNSufami::MiB && !b)){
+            Unload();return LOADERROR_BADROMSIZE;
+        }
+        const unsigned ram=GetSufamiRAM(0)+GetSufamiRAM(1);
+        if(ram)m_Flags|=SNROM_FLAG_SAVERAM;
+        m_uSRAMSize=ram/128;
+        m_uROMSize=m_uRomBytes/0x20000;
+        m_eVideoType=SNROM_VIDEO_NTSC;
+        m_pCartInfo=GetCartInfo(0x7fc0);
+        memset(m_Name,0,sizeof m_Name);
+        if(a){
+            for(unsigned i=0;i<14;++i){
+                Uint8 c=m_pRomData[SNSufami::MiB+16+i];
+                m_Name[i]=(c>=32&&c<127)?c:'?';
+            }
+        }else strcpy((char*)m_Name,"Sufami Turbo");
+        m_bLoaded=true;return LOADERROR_NONE;
+    }
+    if(SNSufami::Mini(m_pRomData,m_uRomBytes)){
+        // Raw mini-cartridge requires a BIOS; the PS2 loader assembles it.
+        Unload();return LOADERROR_BADROMSIZE;
+    }
+
 	/* Type-2 is deliberately opt-in. Historical Snes9x documentation notes
 	   that odd SuperFX Type-2 dumps are not safely distinguishable from a
 	   normal image by header inspection alone. */
@@ -1253,7 +1305,7 @@ Uint32 SnesRom::GetNumExts()
 	   silently classifies those files as BROWSER_ENTRYTYPE_OTHER and
 	   refuses to launch them. List all four flavours so the launcher
 	   recognises the ROMs people actually have. */
-	return 4;
+	return 5;
 }
 
 char *SnesRom::GetExtName(Uint32 uExt)
@@ -1268,6 +1320,7 @@ char *SnesRom::GetExtName(Uint32 uExt)
 			return (char *)"swc";
 		case 3:
 			return (char *)"fig";
+        case 4:return (char *)"st";
 		default:
 			return NULL;
 	}
@@ -1291,7 +1344,17 @@ char   *SnesRom::GetMapperName()
 		return (char *)"ExHiROM";
 	case SNROM_MAPPING_SA1:
 		return (char *)"SA-1";
+    case SNROM_MAPPING_SUFAMI:return (char *)"Sufami Turbo";
 	default:
 		return NULL;
 	}
+}
+
+Uint32 SnesRom::GetSufamiROM(unsigned slot) const {
+    unsigned base=(slot+1)*SNSufami::MiB;
+    return slot<2&&m_uRomBytes>base?SNSufami::RomBytes(m_pRomData+base,m_uRomBytes-base):0;
+}
+Uint32 SnesRom::GetSufamiRAM(unsigned slot) const {
+    unsigned base=(slot+1)*SNSufami::MiB;
+    return slot<2&&m_uRomBytes>base?SNSufami::RamBytes(m_pRomData+base,m_uRomBytes-base):0;
 }

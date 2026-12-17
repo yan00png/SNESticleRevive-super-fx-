@@ -73,6 +73,13 @@ def main():
                 assert len(dispatch) == len(counts)
                 assert all(slow <= fused and fused + retired <= total
                            for (fused, slow, _, _), (_, _, retired), total in zip(dispatch, block, counts))
+                spans = [tuple(map(int, row)) for row in re.findall(
+                    r"\[snes-gsu-register-span\] enabled=(\d+) runs=(\d+) retired=(\d+)", log)]
+                assert len(spans) == len(counts)
+                assert all((runs > 0) == (retired > 0) and
+                           (enabled or not retired) and retired + fused + blocked <= total
+                           for (enabled, runs, retired), (fused, _, _, _), (_, _, blocked), total
+                           in zip(spans, dispatch, block, counts))
                 entry = [tuple(map(int, row)) for row in re.findall(
                     r"\[snes-gsu-entry-sample\] n=(\d+) next-cache=(\d+)", log)]
                 fetch = [tuple(map(int, row)) for row in re.findall(
@@ -86,8 +93,22 @@ def main():
                     stages = re.findall(r"\[snes-gsu-stage\] name=([\w-]+) calls=(\d+) samples=(\d+) ticks=(\d+)", log)
                     assert len(stages) == 11 * len(counts), len(stages)
                     assert all(int(samples) <= int(calls) for _, calls, samples, _ in stages)
+                jit = [tuple(map(int, row)) for row in re.findall(
+                    r"\[snes-gsu-jit\] enabled=(\d+) runs=(\d+) retired=(\d+)", log)]
+                # Native leaves replace dispatch work, but never guest work.
+                if jit:
+                    assert len(jit) == len(counts)
+                    assert all((runs > 0) == (native > 0) and (enabled or not native)
+                               and native + fused + blocked + span <= total
+                               for (enabled, runs, native), (fused, _, _, _),
+                               (_, _, blocked), (_, _, span), total in
+                               zip(jit, dispatch, block, spans, counts))
                 results.append((counts, block, wide, kernels, dispatch, fetch))
-            assert results[0] == results[1], (name, results)
+                if exe == a.light:
+                    native_enabled = any(row[0] for row in jit)
+            assert results[0][0] == results[1][0], (name, results)
+            if not native_enabled:
+                assert results[0] == results[1], (name, results)
             total += sum(results[0][0])
         print(f"PASS: {total} retired GSU instructions counted exactly in diag1 and diag2")
 

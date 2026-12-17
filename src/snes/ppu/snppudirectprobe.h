@@ -88,13 +88,30 @@ static inline void SnesPPUProbeBuildLut(Uint32 *lut, const Uint32 *palette,
     }
 }
 static inline void SnesPPUProbeFill8(Uint32 *out, Uint32 color);
+static inline void SnesPPUProbeFill16(Uint32 *out, Uint32 color);
+static inline bool SnesPPUProbeFlat16(const Uint8 *indices)
+{
+    Uint64 lo, hi;
+    memcpy(&lo, indices, sizeof(lo));
+    memcpy(&hi, indices + 8, sizeof(hi));
+    return lo == hi && ((lo ^ (lo << 8)) >> 8) == 0;
+}
 
 static inline bool SnesPPUProbeFlat8(const Uint8 *indices)
 {
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    // The indexed main/sub rows are aligned to at least 16 bytes and all
+    // callers pass eight-pixel cell boundaries. One native EE load and
+    // a 64-bit adjacent-byte comparison avoid a second word load/branch.
+    Uint64 v;
+    memcpy(&v, __builtin_assume_aligned(indices, 8), sizeof(v));
+    return ((v ^ (v << 8)) >> 8) == 0;
+#else
     Uint32 lo, hi;
     memcpy(&lo, indices, sizeof(lo));
     memcpy(&hi, indices + 4, sizeof(hi));
     return lo == hi && ((lo ^ (lo >> 8)) & 0x00ffffffu) == 0;
+#endif
 }
 
 static inline void SnesPPUProbeFastDirect(Uint32 *out, const Uint8 *indices,
@@ -118,13 +135,21 @@ static inline void SnesPPUProbeFastDirect(Uint32 *out, const Uint8 *indices,
         }
         return;
     }
-    for (unsigned x = 0; x < 256; x += 8)
+    for (unsigned x = 0; x < 256; x += 16)
     {
-        if (SnesPPUProbeFlat8(indices + x))
-            SnesPPUProbeFill8(out + x, lut[indices[x]]);
-        else
-            for (unsigned j = 0; j < 8; ++j)
-                out[x + j] = lut[indices[x + j]];
+        if (SnesPPUProbeFlat16(indices + x))
+        {
+            SnesPPUProbeFill16(out + x, lut[indices[x]]);
+            continue;
+        }
+        for (unsigned cell = x; cell < x + 16; cell += 8)
+        {
+            if (SnesPPUProbeFlat8(indices + cell))
+                SnesPPUProbeFill8(out + cell, lut[indices[cell]]);
+            else
+                for (unsigned j = 0; j < 8; ++j)
+                    out[cell + j] = lut[indices[cell + j]];
+        }
     }
 }
 
@@ -154,6 +179,41 @@ static inline Uint32 SnesPPUProbeScale(Uint32 rgba, unsigned brightness)
     const Uint32 g = ((rgba & 0x0000ff00u) * brightness >> 7) & 0x0000ff00u;
     return 0x80000000u | rb | g;
 }
+/* A dim, identity-math line uses the same output for every occurrence of
+   a palette index. Build only the active brightness, and update individual
+   CGRAM entries while it is live. No per-pixel tag lookup or RGB multiply.
+   This LUT lives in EE RAM, not the fixed 2 KiB scratch palette slab. */
+struct SnesPPUProbeDimLut
+{
+    Uint32 pixels[256];
+    unsigned intensity = 16, pending = 16;
+    bool carrier16 = false;
+    void Reset() { intensity = pending = 16; }
+    void Set(unsigned index, Uint32 packed)
+    {
+        if (intensity < 15)
+            pixels[index] = SnesPPUProbeCarrier(
+                SnesPPUProbeScale(SnesPPUProbeUnpack(packed), intensity * 128u / 15u), carrier16);
+    }
+    // Admit only after two observations of the same level. A raster
+    // effect changing brightness every line keeps the existing lazy path.
+    const Uint32 *TryGet(const Uint32 *packed, unsigned level, bool carrier)
+    {
+        if (level >= 15) return 0;
+        if (intensity != level || carrier16 != carrier) {
+            if (pending != level) {
+                pending = level;
+                return 0;
+            }
+            intensity = level;
+            carrier16 = carrier;
+            for (unsigned i = 0; i < 256; ++i) Set(i, packed[i]);
+        }
+        pending = level;
+        return pixels;
+    }
+};
+
 template<bool Subtract>
 static inline Uint32 SnesPPUProbePackedMath(Uint32 a, Uint32 b, bool half)
 {
@@ -162,6 +222,9 @@ static inline Uint32 SnesPPUProbePackedMath(Uint32 a, Uint32 b, bool half)
     if (half) {
         a = (a >> 1) & channels;
         b = (b >> 1) & channels;
+        // Two halved 8-bit components sum to at most 254. No saturation
+        // or cross-lane carry is possible in this case.
+        if (!Subtract) return a + b;
     }
     if (Subtract) {
         Uint32 v = (a | guards) - b;
@@ -171,6 +234,366 @@ static inline Uint32 SnesPPUProbePackedMath(Uint32 a, Uint32 b, bool half)
     Uint32 v = a + b;
     Uint32 overflow = v & guards;
     return (v | (overflow - (overflow >> 8))) & channels;
+}
+
+/* Avoid expanding to RGBA and quantizing it again in the common
+   full-brightness native carrier. The RGB lanes are at bit 0/10/20,
+   and PSMCT16 takes their top five bits. Alpha is always set for math. */
+template<bool FullIntensity, bool Carrier16>
+static inline Uint32 SnesPPUProbeFinishPacked(Uint32 packed, unsigned brightness)
+{
+    if (FullIntensity && Carrier16)
+    {
+        const Uint32 p = 0x8000u | ((packed >> 3) & 31u) |
+            ((packed >> 8) & 0x3e0u) | ((packed >> 13) & 0x7c00u);
+        return p | (p << 16);
+    }
+    Uint32 rgba = SnesPPUProbeUnpack(packed);
+    if (!FullIntensity) rgba = SnesPPUProbeScale(rgba, brightness);
+    return SnesPPUProbeCarrier(rgba, Carrier16);
+}
+
+/* Four independent full-brightness pixels. On the EE, the packed
+   10-bit lanes fit in each of four native MMI words; all shifts below are
+   per word. Explicit qword registers prevent compiler TI-mode splits.
+   The portable implementation is also the reference for native tests. */
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath4(Uint32 *out,
+    Uint32 a0, Uint32 a1, Uint32 a2, Uint32 a3,
+    Uint32 b0, Uint32 b1, Uint32 b2, Uint32 b3)
+{
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    if (!((unsigned long)out & 15u))
+    {
+        static const Uint32 masks[6][4] __attribute__((aligned(16))) = {
+            {0x0ff3fcffu,0x0ff3fcffu,0x0ff3fcffu,0x0ff3fcffu},
+            {0x10040100u,0x10040100u,0x10040100u,0x10040100u},
+            {31u,31u,31u,31u},
+            {0x3e0u,0x3e0u,0x3e0u,0x3e0u},
+            {0x7c00u,0x7c00u,0x7c00u,0x7c00u},
+            {0x8000u,0x8000u,0x8000u,0x8000u}
+        };
+        // Keep the whole operation inside one assembly block so neither the
+        // register allocator nor a scalar instruction may spill a qword.
+        __asm__ __volatile__(
+            "pextlw $8,%2,%1\n\t"
+            "pextlw $9,%4,%3\n\t"
+            "pcpyld $8,$9,$8\n\t"
+            "pextlw $9,%6,%5\n\t"
+            "pextlw $10,%8,%7\n\t"
+            "pcpyld $9,$10,$9\n\t"
+            ".if %10\n\t"
+            "lq $11,0(%9)\n\t"
+            "psrlw $8,$8,1\n\t"
+            "psrlw $9,$9,1\n\t"
+            "pand $8,$8,$11\n\t"
+            "pand $9,$9,$11\n\t"
+            ".endif\n\t"
+            ".if %11\n\t"
+            "lq $11,16(%9)\n\t"
+            "por $8,$8,$11\n\t"
+            "psubw $8,$8,$9\n\t"
+            "pand $10,$8,$11\n\t"
+            "psrlw $11,$10,8\n\t"
+            "psubw $10,$10,$11\n\t"
+            "pand $8,$8,$10\n\t"
+            ".else\n\t"
+            "paddw $8,$8,$9\n\t"
+            ".if %10 == 0\n\t"
+            "lq $11,16(%9)\n\t"
+            "pand $10,$8,$11\n\t"
+            "psrlw $11,$10,8\n\t"
+            "psubw $10,$10,$11\n\t"
+            "por $8,$8,$10\n\t"
+            "lq $11,0(%9)\n\t"
+            "pand $8,$8,$11\n\t"
+            ".endif\n\t"
+            ".endif\n\t"
+            // Direct RGB5551 quantization, then duplicate the low half.
+            "psrlw $9,$8,3\n\t"
+            "lq $11,32(%9)\n\t"
+            "pand $9,$9,$11\n\t"
+            "psrlw $10,$8,8\n\t"
+            "lq $11,48(%9)\n\t"
+            "pand $10,$10,$11\n\t"
+            "por $9,$9,$10\n\t"
+            "psrlw $10,$8,13\n\t"
+            "lq $11,64(%9)\n\t"
+            "pand $10,$10,$11\n\t"
+            "por $9,$9,$10\n\t"
+            "lq $11,80(%9)\n\t"
+            "por $9,$9,$11\n\t"
+            "psllw $10,$9,16\n\t"
+            "por $9,$9,$10\n\t"
+            "sq $9,0(%0)"
+            : : "r"(out), "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(masks),
+                "i"(Half), "i"(Subtract)
+            : "$8","$9","$10","$11","memory");
+        return;
+    }
+#endif
+    out[0] = SnesPPUProbeFinishPacked<true,true>(SnesPPUProbePackedMath<Subtract>(a0,b0,Half),128);
+    out[1] = SnesPPUProbeFinishPacked<true,true>(SnesPPUProbePackedMath<Subtract>(a1,b1,Half),128);
+    out[2] = SnesPPUProbeFinishPacked<true,true>(SnesPPUProbePackedMath<Subtract>(a2,b2,Half),128);
+    out[3] = SnesPPUProbeFinishPacked<true,true>(SnesPPUProbePackedMath<Subtract>(a3,b3,Half),128);
+}
+
+/* RGBA32 is the default PS2 carrier. Each byte is an independent
+   channel, so use native unsigned byte saturation instead of unpacking
+   the 10-bit scalar representation. Half math uses per-byte flooring:
+   the mask removes the low bit shifted in from the next channel.
+   Alpha is canonicalized after math, irrespective of palette alpha. */
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath4RGBA(Uint32 *out,
+    Uint32 a0, Uint32 a1, Uint32 a2, Uint32 a3,
+    Uint32 b0, Uint32 b1, Uint32 b2, Uint32 b3)
+{
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    if (!((unsigned long)out & 15u))
+    {
+        static const Uint32 masks[3][4] _ALIGN(16) = {
+            {0x7f7f7f7fu,0x7f7f7f7fu,0x7f7f7f7fu,0x7f7f7f7fu},
+            {0x00ffffffu,0x00ffffffu,0x00ffffffu,0x00ffffffu},
+            {0x80000000u,0x80000000u,0x80000000u,0x80000000u}
+        };
+        __asm__ __volatile__(
+            "pextlw $8,%2,%1\n\t"
+            "pextlw $9,%4,%3\n\t"
+            "pcpyld $8,$9,$8\n\t"
+            "pextlw $9,%6,%5\n\t"
+            "pextlw $10,%8,%7\n\t"
+            "pcpyld $9,$10,$9\n\t"
+            ".if %10\n\t"
+            "lq $11,0(%9)\n\t"
+            "psrlw $8,$8,1\n\t"
+            "psrlw $9,$9,1\n\t"
+            "pand $8,$8,$11\n\t"
+            "pand $9,$9,$11\n\t"
+            ".endif\n\t"
+            ".if %11\n\t"
+            "psubub $8,$8,$9\n\t"
+            ".else\n\t"
+            "paddub $8,$8,$9\n\t"
+            ".endif\n\t"
+            "lq $10,16(%9)\n\t"
+            "lq $11,32(%9)\n\t"
+            "pand $8,$8,$10\n\t"
+            "por $8,$8,$11\n\t"
+            "sq $8,0(%0)"
+            : : "r"(out), "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                "r"(b0), "r"(b1), "r"(b2), "r"(b3), "r"(masks),
+                "i"(Half), "i"(Subtract)
+            : "$8","$9","$10","$11","memory");
+        return;
+    }
+#endif
+    out[0] = SnesPPUProbeBlendPixel(a0,b0,true,true,Half,Subtract,15);
+    out[1] = SnesPPUProbeBlendPixel(a1,b1,true,true,Half,Subtract,15);
+    out[2] = SnesPPUProbeBlendPixel(a2,b2,true,true,Half,Subtract,15);
+    out[3] = SnesPPUProbeBlendPixel(a3,b3,true,true,Half,Subtract,15);
+}
+
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath8FixedRGBA(Uint32 *, const Uint8 *,
+    const Uint32 *, Uint32);
+
+template<bool Subtract, bool Half>
+static inline bool SnesPPUProbeCheckFlatMath8RGBA(const Uint32 *a, const Uint32 *b)
+{
+    const Uint8 indices[8] = {0,1,2,3,3,1,0,2};
+    Uint32 output[8] _ALIGN(16);
+    SnesPPUProbeMath8FixedRGBA<Subtract,Half>(output,indices,a,b[1]);
+    for (unsigned j=0;j<8;++j)
+        if (output[j] != SnesPPUProbeBlendPixel(a[indices[j]],b[1],true,true,Half,Subtract,15))
+            return false;
+    return true;
+}
+
+/* Test actual EE lane order, signed/unsigned saturation and quantization
+   when the renderer is constructed. A compiler/assembler/toolchain change
+   can never silently activate an incorrect native color math path. */
+template<bool Subtract, bool Half>
+static inline bool SnesPPUProbeCheckMath4(const Uint32 *a, const Uint32 *b)
+{
+    Uint32 output[4] _ALIGN(16);
+    SnesPPUProbeMath4<Subtract,Half>(output,
+        SnesPPUProbePack(a[0]), SnesPPUProbePack(a[1]),
+        SnesPPUProbePack(a[2]), SnesPPUProbePack(a[3]),
+        SnesPPUProbePack(b[0]), SnesPPUProbePack(b[1]),
+        SnesPPUProbePack(b[2]), SnesPPUProbePack(b[3]));
+    for (unsigned j=0; j<4; ++j)
+        if (output[j] != SnesPPUProbeCarrier(
+            SnesPPUProbeBlendPixel(a[j],b[j],true,true,Half,Subtract,15),true))
+            return false;
+    return true;
+}
+template<bool Subtract, bool Half>
+static inline bool SnesPPUProbeCheckMath4RGBA(const Uint32 *a, const Uint32 *b)
+{
+    Uint32 output[4] _ALIGN(16);
+    SnesPPUProbeMath4RGBA<Subtract,Half>(output,
+        a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]);
+    for (unsigned j=0; j<4; ++j)
+        if (output[j] != SnesPPUProbeBlendPixel(a[j],b[j],true,true,Half,Subtract,15))
+            return false;
+    return true;
+}
+static inline bool SnesPPUProbeCheckNativeMath()
+{
+    Uint32 rng = 0x913157acu;
+    for (unsigned group=0; group<128; ++group)
+    {
+        Uint32 a[4], b[4];
+        for (unsigned j=0; j<4; ++j)
+        {
+            rng = rng * 1664525u + 1013904223u; a[j] = rng;
+            rng = rng * 1664525u + 1013904223u; b[j] = rng;
+        }
+        if (!group) {
+            a[0]=0x00ffffffu; b[0]=0x00ffffffu;
+            a[1]=0x00000000u; b[1]=0x00ffffffu;
+            a[2]=0x00ffffffu; b[2]=0x00000000u;
+            a[3]=0x00010203u; b[3]=0x00040302u;
+        }
+        if (!SnesPPUProbeCheckMath4<false,false>(a,b) ||
+            !SnesPPUProbeCheckMath4<false,true>(a,b) ||
+            !SnesPPUProbeCheckMath4<true,false>(a,b) ||
+            !SnesPPUProbeCheckMath4<true,true>(a,b) ||
+            !SnesPPUProbeCheckMath4RGBA<false,false>(a,b) ||
+            !SnesPPUProbeCheckMath4RGBA<false,true>(a,b) ||
+            !SnesPPUProbeCheckMath4RGBA<true,false>(a,b) ||
+            !SnesPPUProbeCheckMath4RGBA<true,true>(a,b) ||
+            !SnesPPUProbeCheckFlatMath8RGBA<false,false>(a,b) ||
+            !SnesPPUProbeCheckFlatMath8RGBA<false,true>(a,b) ||
+            !SnesPPUProbeCheckFlatMath8RGBA<true,false>(a,b) ||
+            !SnesPPUProbeCheckFlatMath8RGBA<true,true>(a,b))
+            return false;
+    }
+    return true;
+}
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+static bool SnesPPUProbeMmiReady = false;
+#endif
+
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath8(Uint32 *out, const Uint8 *main,
+    const Uint8 *sub, const Uint32 *packed, Uint32 fixedColor, bool flatSub,
+    Uint32 flatOperand)
+{
+    for (unsigned j=0; j<8; j+=4)
+    {
+        const unsigned s0 = flatSub ? 0 : sub[j];
+        const unsigned s1 = flatSub ? 0 : sub[j+1];
+        const unsigned s2 = flatSub ? 0 : sub[j+2];
+        const unsigned s3 = flatSub ? 0 : sub[j+3];
+        SnesPPUProbeMath4<Subtract,Half>(out+j,
+            packed[main[j]], packed[main[j+1]],
+            packed[main[j+2]], packed[main[j+3]],
+            flatSub ? flatOperand : (s0 ? packed[s0] : fixedColor),
+            flatSub ? flatOperand : (s1 ? packed[s1] : fixedColor),
+            flatSub ? flatOperand : (s2 ? packed[s2] : fixedColor),
+            flatSub ? flatOperand : (s3 ? packed[s3] : fixedColor));
+    }
+}
+
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath8RGBA(Uint32 *out, const Uint8 *main,
+    const Uint8 *sub, const Uint32 *rgba, Uint32 fixedColor, bool flatSub,
+    Uint32 flatOperand)
+{
+    for (unsigned j=0; j<8; j+=4)
+    {
+        const unsigned s0 = flatSub ? 0 : sub[j];
+        const unsigned s1 = flatSub ? 0 : sub[j+1];
+        const unsigned s2 = flatSub ? 0 : sub[j+2];
+        const unsigned s3 = flatSub ? 0 : sub[j+3];
+        SnesPPUProbeMath4RGBA<Subtract,Half>(out+j,
+            rgba[main[j]], rgba[main[j+1]], rgba[main[j+2]], rgba[main[j+3]],
+            flatSub ? flatOperand : (s0 ? rgba[s0] : fixedColor),
+            flatSub ? flatOperand : (s1 ? rgba[s1] : fixedColor),
+            flatSub ? flatOperand : (s2 ? rgba[s2] : fixedColor),
+            flatSub ? flatOperand : (s3 ? rgba[s3] : fixedColor));
+    }
+}
+
+template<bool Subtract, bool Half>
+static inline void SnesPPUProbeMath8FixedRGBA(Uint32 *out, const Uint8 *main,
+    const Uint32 *rgba, Uint32 flatOperand)
+{
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    if (!((unsigned long)out & 15u))
+    {
+        // One broadcast operand and one mask setup serve both qwords.
+        // All source pixels are independently indexed; no alpha or color
+        // assumption is made about CGRAM. Half math floors both operands.
+        static const Uint32 masks[3][4] _ALIGN(16) = {
+            {0x7f7f7f7fu,0x7f7f7f7fu,0x7f7f7f7fu,0x7f7f7f7fu},
+            {0x00ffffffu,0x00ffffffu,0x00ffffffu,0x00ffffffu},
+            {0x80000000u,0x80000000u,0x80000000u,0x80000000u}
+        };
+        const Uint32 b = Half ? ((flatOperand >> 1) & 0x007f7f7fu) : flatOperand;
+        __asm__ __volatile__(
+            "pextlw $8,%[b],%[b]\n\t"
+            "pcpyld $8,$8,$8\n\t"
+            "lq $11,16(%[m])\n\t"
+            "lq $12,32(%[m])\n\t"
+            ".if %[half]\n\t"
+            "lq $13,0(%[m])\n\t"
+            ".endif\n\t"
+            "pextlw $9,%[a1],%[a0]\n\t"
+            "pextlw $10,%[a3],%[a2]\n\t"
+            "pcpyld $9,$10,$9\n\t"
+            ".if %[half]\n\t"
+            "psrlw $9,$9,1\n\t"
+            "pand $9,$9,$13\n\t"
+            ".endif\n\t"
+            ".if %[sub]\n\t"
+            "psubub $9,$9,$8\n\t"
+            ".else\n\t"
+            "paddub $9,$9,$8\n\t"
+            ".endif\n\t"
+            "pand $9,$9,$11\n\t"
+            "por $9,$9,$12\n\t"
+            "sq $9,0(%[out])\n\t"
+            "pextlw $9,%[a5],%[a4]\n\t"
+            "pextlw $10,%[a7],%[a6]\n\t"
+            "pcpyld $9,$10,$9\n\t"
+            ".if %[half]\n\t"
+            "psrlw $9,$9,1\n\t"
+            "pand $9,$9,$13\n\t"
+            ".endif\n\t"
+            ".if %[sub]\n\t"
+            "psubub $9,$9,$8\n\t"
+            ".else\n\t"
+            "paddub $9,$9,$8\n\t"
+            ".endif\n\t"
+            "pand $9,$9,$11\n\t"
+            "por $9,$9,$12\n\t"
+            "sq $9,16(%[out])"
+            : : [out] "r"(out), [m] "r"(masks), [b] "r"(b),
+                [a0] "r"(rgba[main[0]]), [a1] "r"(rgba[main[1]]),
+                [a2] "r"(rgba[main[2]]), [a3] "r"(rgba[main[3]]),
+                [a4] "r"(rgba[main[4]]), [a5] "r"(rgba[main[5]]),
+                [a6] "r"(rgba[main[6]]), [a7] "r"(rgba[main[7]]),
+                [half] "i"(Half), [sub] "i"(Subtract)
+            : "$8","$9","$10","$11","$12","$13","memory");
+        return;
+    }
+#endif
+    SnesPPUProbeMath8RGBA<Subtract,Half>(out,main,main,rgba,flatOperand,true,flatOperand);
+}
+
+template<bool Subtract, bool Half, bool Carrier16>
+static inline void SnesPPUProbeMath8Native(Uint32 *out, const Uint8 *main,
+    const Uint8 *sub, const Uint32 *lut, const Uint32 *packed,
+    Uint32 fixedColor, bool flatSub, Uint32 flatOperand)
+{
+    if (Carrier16)
+        SnesPPUProbeMath8<Subtract,Half>(out,main,sub,packed,fixedColor,flatSub,flatOperand);
+    else
+        SnesPPUProbeMath8RGBA<Subtract,Half>(out,main,sub,lut,
+            SnesPPUProbeUnpack(fixedColor),flatSub,SnesPPUProbeUnpack(flatOperand));
 }
 
 /* Reuse fixed-color results across scanlines. The key includes the actual
@@ -219,6 +642,178 @@ struct SnesPPUProbeFixedCache
     }
 };
 
+/* Real subscreen color math often combines the same few palette pairs
+   over many neighboring pixels/lines. Index keys are valid only within
+   one palette/effect generation; the owner invalidates at CGRAM changes.
+   Keep this optional working set at 4 KiB (half of the EE D-cache).
+   Back off on high-entropy scenes rather than thrashing the cache. */
+struct SnesPPUProbePairCache
+{
+    enum { Slots = 512, KeyBits = 17 };
+    struct Entry { Uint32 tag, pixel; };
+    Entry entries[Slots];
+    struct Cell {
+        Uint64 main, sub;
+        Uint32 tag;
+        Uint32 pixel[8] _ALIGN(16);
+    } _ALIGN(16);
+    Cell cells[64];
+    Uint32 cellProbes, cellMisses, cellLines, cellCooldown;
+    Uint32 totalCellProbes, totalCellMisses, cellSkipped;
+    Uint32 epoch, effect, probes, misses, lines, cooldown;
+    Uint32 totalProbes, totalMisses, skipped;
+    bool dirty;
+
+    void Reset() {
+        memset(entries, 0, sizeof(entries));
+        memset(cells, 0, sizeof(cells));
+        cellProbes = cellMisses = cellLines = cellCooldown = 0;
+        totalCellProbes = totalCellMisses = cellSkipped = 0;
+        epoch = 0; effect = ~0u; dirty = true;
+        probes = misses = lines = cooldown = 0;
+        totalProbes = totalMisses = skipped = 0;
+    }
+    void Invalidate() { dirty = true; }
+    bool Prepare(Uint32 fixedColor, unsigned intensity, bool subtract, bool carrier16) {
+        const Uint32 e = (fixedColor & 0xffffffu) | (intensity << 24) |
+            (Uint32(subtract) << 28) | (Uint32(carrier16) << 29);
+        if (dirty || e != effect) {
+            effect = e; dirty = false;
+            epoch += 1u << KeyBits;
+            if (!epoch) {
+                memset(entries, 0, sizeof(entries));
+                memset(cells, 0, sizeof(cells));
+                epoch = 1u << KeyBits;
+            }
+        }
+        if (intensity == 15) {
+            if (cellCooldown) { --cellCooldown; ++cellSkipped; return false; }
+        } else if (cooldown) { --cooldown; ++skipped; return false; }
+        return true;
+    }
+    void EndLine(bool full) {
+        if (full) {
+            if (++cellLines < 8) return;
+            totalCellProbes += cellProbes; totalCellMisses += cellMisses;
+            // Cache of complete groups pays off only for repeated cells.
+            if (cellProbes >= 32 && cellMisses * 4 > cellProbes * 3) cellCooldown = 128;
+            cellProbes = cellMisses = cellLines = 0;
+            return;
+        }
+        if (++lines < 16) return;
+        totalProbes += probes; totalMisses += misses;
+        if (probes >= 128 && misses * 2 > probes) cooldown = 64;
+        probes = misses = lines = 0;
+    }
+    static void CopyCell(Uint32 *out, const Uint32 *in) {
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+        if (!(((unsigned long)out | (unsigned long)in) & 15u)) {
+            __asm__ __volatile__(
+                "lq $8,0(%1)\n\t"
+                "lq $9,16(%1)\n\t"
+                "sq $8,0(%0)\n\t"
+                "sq $9,16(%0)"
+                : : "r"(out),"r"(in) : "$8","$9","memory");
+            return;
+        }
+#endif
+        memcpy(out,in,32);
+    }
+    // At full brightness retain MMI for new groups. Repeated groups skip
+    // palette gathers, arithmetic, and individual pixel cache tags.
+    Cell *ProbeCell(Uint32 *out,const Uint8 *main,const Uint8 *sub,bool half) {
+        Uint64 a,b;
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+        memcpy(&a,__builtin_assume_aligned(main,8),8);
+        memcpy(&b,__builtin_assume_aligned(sub,8),8);
+#else
+        memcpy(&a,main,8); memcpy(&b,sub,8);
+#endif
+        Uint64 folded=a ^ (a>>17) ^ (b<<9) ^ (b>>19);
+        unsigned idx=(unsigned(folded) ^ unsigned(folded>>32) ^ (half?31:0))&63;
+        Cell &c=cells[idx];
+        const Uint32 tag=epoch|unsigned(half);
+        ++cellProbes;
+        if (c.tag==tag && c.main==a && c.sub==b) {
+            CopyCell(out,c.pixel);
+            return 0;
+        }
+        ++cellMisses;
+        c.main=a; c.sub=b; c.tag=tag;
+        return &c;
+    }
+    template<bool Subtract, bool Carrier16>
+    void ComposeCell(Uint32 *out,const Uint8 *main,const Uint8 *sub,
+        const Uint32 *lut,const Uint32 *packed,Uint32 fixedColor,
+        bool half,bool flatSub,Uint32 flatOperand) {
+        (void)lut; // Native MMI uses the RGBA palette; scalar builds use packed RGB.
+        Cell *c=ProbeCell(out,main,sub,half);
+        if (!c) return;
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+        if (SnesPPUProbeMmiReady) {
+            if (half) SnesPPUProbeMath8Native<Subtract,true,Carrier16>(
+                out,main,sub,lut,packed,fixedColor,flatSub,flatOperand);
+            else SnesPPUProbeMath8Native<Subtract,false,Carrier16>(
+                out,main,sub,lut,packed,fixedColor,flatSub,flatOperand);
+        } else
+#endif
+        for (unsigned j=0;j<8;++j) {
+            const unsigned si=sub[j];
+            out[j]=SnesPPUProbeFinishPacked<true,Carrier16>(
+                SnesPPUProbePackedMath<Subtract>(packed[main[j]],
+                    flatSub ? flatOperand : (si ? packed[si] : fixedColor),half),128);
+        }
+        CopyCell(c->pixel,out);
+    }
+    template<bool Subtract, bool FullIntensity, bool Carrier16>
+    Uint32 Get(unsigned mi, unsigned si, bool half, const Uint32 *packed,
+               Uint32 fixedColor, unsigned brightness) {
+        const Uint32 key = (mi << 9) | (si << 1) | unsigned(half);
+        const Uint32 tag = epoch | key;
+        Entry &e = entries[((mi * 33u) ^ (si * 17u) ^ (half ? 256u : 0)) & (Slots-1)];
+        if (e.tag == tag) return e.pixel;
+        ++misses;
+        e.pixel = SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+            SnesPPUProbePackedMath<Subtract>(packed[mi],
+                si ? packed[si] : fixedColor, half), brightness);
+        e.tag = tag;
+        return e.pixel;
+    }
+};
+
+/* The two hot tables have the same lifetime and index ordering. On PS2
+   they can share the renderer-owned scratchpad, without competing with
+   the BG/OBJ/CPU working sets in the EE's 8 KiB data cache. */
+struct SnesPPUProbePaletteTables
+{
+    Uint32 lut[256];
+    Uint32 packed[256];
+
+    void Set(unsigned index, Uint32 rgba, bool carrier16,
+             SnesPPUProbeFixedCache &cache)
+    {
+        lut[index] = SnesPPUProbeCarrier(rgba, carrier16);
+        packed[index] = SnesPPUProbePack(rgba);
+        cache.BindPaletteEntry(index, packed[index]);
+    }
+
+    bool RepairBackdrop(Uint32 rgba, bool carrier16, SnesPPUProbeFixedCache &cache)
+    {
+        if (lut[0] == SnesPPUProbeCarrier(rgba, carrier16) &&
+            packed[0] == SnesPPUProbePack(rgba))
+            return false;
+        Set(0, rgba, carrier16, cache);
+        return true;
+    }
+
+    void Rebuild(const Uint32 *palette, bool carrier16,
+                 SnesPPUProbeFixedCache &cache)
+    {
+        for (unsigned i = 0; i < 256; ++i)
+            Set(i, SnesPPUProbePalette(palette, i), carrier16, cache);
+    }
+};
+
 template<bool Subtract, bool FullIntensity, bool Carrier16, bool Bound = false>
 static inline Uint32 SnesPPUProbeFixedPixel(SnesPPUProbeFixedCache *cache,
     unsigned index, const Uint32 *packed, Uint32 fixedColor, bool half,
@@ -230,10 +825,8 @@ static inline Uint32 SnesPPUProbeFixedPixel(SnesPPUProbeFixedCache *cache,
     const Uint32 source = packed[index];
     const Uint64 tag = (Uint64)source | ((Uint64)(cache ? cache->effect : 0) << 32);
     if (!Bound && cache && cache->key[slot] == tag) return cache->pixel[slot];
-    Uint32 rgba = SnesPPUProbeUnpack(
-        SnesPPUProbePackedMath<Subtract>(source, fixedColor, half));
-    if (!FullIntensity) rgba = SnesPPUProbeScale(rgba, brightness);
-    Uint32 result = SnesPPUProbeCarrier(rgba, Carrier16);
+    Uint32 result = SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+        SnesPPUProbePackedMath<Subtract>(source, fixedColor, half), brightness);
     if (Bound) { cache->boundTag[slot] = cache->boundEpoch; cache->boundPixel[slot] = result; }
     else if (cache) { cache->key[slot] = tag; cache->pixel[slot] = result; }
     return result;
@@ -275,6 +868,25 @@ static inline void SnesPPUProbeFill8(Uint32 *out, Uint32 color)
     for (unsigned j=0;j<8;++j) out[j]=color;
 }
 
+static inline void SnesPPUProbeFill16(Uint32 *out, Uint32 color)
+{
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+    if (!((unsigned long)out & 15u))
+    {
+        __asm__ __volatile__(
+            "pextlw $8,%1,%1\n\t"
+            "pcpyld $8,$8,$8\n\t"
+            "sq $8,0(%0)\n\t"
+            "sq $8,16(%0)\n\t"
+            "sq $8,32(%0)\n\t"
+            "sq $8,48(%0)"
+            : : "r"(out), "r"(color) : "$8","memory");
+        return;
+    }
+#endif
+    for (unsigned j=0;j<16;++j) out[j]=color;
+}
+
 /* Process eight pixels per mask byte. Unaffected groups use the native
    palette directly, and full-intensity math avoids all multiplication.
    Fixed-sub is specialized so no subscreen read is performed. */
@@ -283,7 +895,7 @@ static inline void SnesPPUProbeComposeFastImpl(Uint32 *out,
     const Uint8 *main, const Uint8 *sub, const Uint32 *lut,
     const Uint32 *packed, const Uint8 *mainMask, const Uint8 *subMask,
     const Uint8 *halfMask, Uint32 fixedColor, unsigned brightness,
-    SnesPPUProbeFixedCache *cache)
+    SnesPPUProbeFixedCache *cache, SnesPPUProbePairCache *pairs)
 {
     for (unsigned group = 0; group < 32; ++group)
     {
@@ -302,7 +914,12 @@ static inline void SnesPPUProbeComposeFastImpl(Uint32 *out,
             if (m == 255)
             {
                 if (FullIntensity)
-                    for (unsigned j=0;j<8;++j) out[x+j] = lut[main[x+j]] | alpha;
+                {
+                    if (SnesPPUProbeFlat8(main + x))
+                        SnesPPUProbeFill8(out+x, lut[main[x]] | alpha);
+                    else
+                        for (unsigned j=0;j<8;++j) out[x+j] = lut[main[x+j]] | alpha;
+                }
                 else
                     for (unsigned j=0;j<8;++j)
                         out[x+j] = SnesPPUProbeDimPixel<Carrier16>(
@@ -333,16 +950,55 @@ static inline void SnesPPUProbeComposeFastImpl(Uint32 *out,
             (h == 0 || h == 255))
         {
             // Entire group selects only fixed color. Compute once.
-            Uint32 rgba = SnesPPUProbeUnpack(
-                SnesPPUProbePackedMath<false>(0, fixedColor, h != 0));
-            if (!FullIntensity) rgba = SnesPPUProbeScale(rgba, brightness);
-            SnesPPUProbeFill8(out+x, SnesPPUProbeCarrier(rgba, Carrier16));
+            SnesPPUProbeFill8(out+x, SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+                SnesPPUProbePackedMath<false>(0, fixedColor, h != 0), brightness));
             continue;
         }
         /* Fixed-color effects with a uniform mask need no per-pixel
            mask decoding or subscreen reads. Select the half rule once. */
         if (FixedSub && m == 255 && b == 255 && (h == 0 || h == 255))
         {
+            if (FullIntensity && h == 0 && fixedColor == 0)
+            {
+                // Adding/subtracting black without halving is identity,
+                // but still canonicalize alpha (including backdrop).
+                if (SnesPPUProbeFlat8(main+x))
+                    SnesPPUProbeFill8(out+x,lut[main[x]]|alpha);
+                else
+                    for (unsigned j=0;j<8;++j) out[x+j]=lut[main[x+j]]|alpha;
+                continue;
+            }
+            // Flat backgrounds and large tiles often use the same index
+            // for the entire cell. One cache lookup, two EE qword stores.
+            if (SnesPPUProbeFlat8(main + x))
+            {
+                SnesPPUProbeFill8(out+x,
+                    SnesPPUProbeFixedPixel<Subtract,FullIntensity,Carrier16,Bound>(
+                        cache,main[x],packed,fixedColor,h != 0,brightness));
+                continue;
+            }
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+            // One fixed operand broadcasts through the native saturated
+            // byte math. Avoid an indexed-cache tag test for every pixel
+            // when HDMA changes the fixed RGB between raster lines.
+            if (FullIntensity && SnesPPUProbeMmiReady)
+            {
+                if (Carrier16)
+                {
+                    if (h) SnesPPUProbeMath8<Subtract,true>(
+                        out+x,main+x,sub,packed,fixedColor,true,fixedColor);
+                    else SnesPPUProbeMath8<Subtract,false>(
+                        out+x,main+x,sub,packed,fixedColor,true,fixedColor);
+                }
+                else
+                {
+                    const Uint32 operand = SnesPPUProbeUnpack(fixedColor);
+                    if (h) SnesPPUProbeMath8FixedRGBA<Subtract,true>(out+x,main+x,lut,operand);
+                    else SnesPPUProbeMath8FixedRGBA<Subtract,false>(out+x,main+x,lut,operand);
+                }
+                continue;
+            }
+#endif
             if (h == 0)
                 for (unsigned j=0;j<8;++j)
                 {
@@ -364,14 +1020,80 @@ static inline void SnesPPUProbeComposeFastImpl(Uint32 *out,
             // Uniform subscreen math: decode only the actual palette indices.
             // Sub index zero still selects fixed color, as in the scalar path.
             const bool half = h != 0;
+            if (SnesPPUProbeFlat8(sub + x))
+            {
+                const unsigned si = sub[x];
+                const Uint32 operand = si ? packed[si] : fixedColor;
+                if (FullIntensity && !half && operand == 0)
+                {
+                    if (SnesPPUProbeFlat8(main + x))
+                        SnesPPUProbeFill8(out+x, lut[main[x]] | alpha);
+                    else
+                        for (unsigned j=0;j<8;++j)
+                            out[x+j] = lut[main[x+j]] | alpha;
+                    continue;
+                }
+                if (SnesPPUProbeFlat8(main + x))
+                {
+                    SnesPPUProbeFill8(out+x, SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+                        SnesPPUProbePackedMath<Subtract>(packed[main[x]],operand,half), brightness));
+                    continue;
+                }
+                if (pairs && FullIntensity) {
+                    pairs->ComposeCell<Subtract,Carrier16>(out+x,main+x,sub+x,lut,packed,
+                        fixedColor,half,true,operand);
+                    continue;
+                }
+                if (pairs) {
+                    pairs->probes += 8;
+                    for (unsigned j=0;j<8;++j)
+                        out[x+j] = pairs->Get<Subtract,FullIntensity,Carrier16>(
+                            main[x+j],si,half,packed,fixedColor,brightness);
+                    continue;
+                }
+                // The operand no longer needs eight palette lookups or
+                // transparent-index checks on a uniform subscreen cell.
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+                if (FullIntensity && SnesPPUProbeMmiReady)
+                {
+                    if (half) SnesPPUProbeMath8Native<Subtract,true,Carrier16>(out+x,main+x,sub+x,lut,packed,fixedColor,true,operand);
+                    else SnesPPUProbeMath8Native<Subtract,false,Carrier16>(out+x,main+x,sub+x,lut,packed,fixedColor,true,operand);
+                    continue;
+                }
+#endif
+                for (unsigned j=0;j<8;++j)
+                {
+                    out[x+j] = SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+                        SnesPPUProbePackedMath<Subtract>(packed[main[x+j]],operand,half), brightness);
+                }
+                continue;
+            }
+            if (pairs && FullIntensity) {
+                pairs->ComposeCell<Subtract,Carrier16>(out+x,main+x,sub+x,lut,packed,
+                    fixedColor,half,false,0);
+                continue;
+            }
+            if (pairs) {
+                pairs->probes += 8;
+                for (unsigned j=0;j<8;++j)
+                    out[x+j] = pairs->Get<Subtract,FullIntensity,Carrier16>(
+                        main[x+j],sub[x+j],half,packed,fixedColor,brightness);
+                continue;
+            }
+#if CODE_PLATFORM == CODE_PS2 && defined(__mips__)
+            if (FullIntensity && SnesPPUProbeMmiReady)
+            {
+                if (half) SnesPPUProbeMath8Native<Subtract,true,Carrier16>(out+x,main+x,sub+x,lut,packed,fixedColor,false,0);
+                else SnesPPUProbeMath8Native<Subtract,false,Carrier16>(out+x,main+x,sub+x,lut,packed,fixedColor,false,0);
+                continue;
+            }
+#endif
             for (unsigned j=0;j<8;++j)
             {
                 const unsigned si = sub[x+j];
-                Uint32 rgba = SnesPPUProbeUnpack(
+                out[x+j] = SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
                     SnesPPUProbePackedMath<Subtract>(packed[main[x+j]],
-                        si ? packed[si] : fixedColor, half));
-                if (!FullIntensity) rgba = SnesPPUProbeScale(rgba, brightness);
-                out[x+j] = SnesPPUProbeCarrier(rgba, Carrier16);
+                        si ? packed[si] : fixedColor, half), brightness);
             }
             continue;
         }
@@ -393,14 +1115,18 @@ static inline void SnesPPUProbeComposeFastImpl(Uint32 *out,
                     cache,index,packed,fixedColor,(h & bit) != 0,brightness);
                 continue;
             }
+            if (!FixedSub && !FullIntensity && pairs && (m & bit) && (b & bit)) {
+                ++pairs->probes;
+                out[x] = pairs->Get<Subtract,FullIntensity,Carrier16>(
+                    main[x],sub[x],(h & bit) != 0,packed,fixedColor,brightness);
+                continue;
+            }
             Uint32 a = (m & bit) ? packed[main[x]] : 0;
             Uint32 operand = 0;
             if (b & bit)
                 operand = (FixedSub || !sub[x]) ? fixedColor : packed[sub[x]];
-            Uint32 rgba = SnesPPUProbeUnpack(
-                SnesPPUProbePackedMath<Subtract>(a, operand, (h & bit) != 0));
-            if (!FullIntensity) rgba = SnesPPUProbeScale(rgba, brightness);
-            out[x] = SnesPPUProbeCarrier(rgba, Carrier16);
+            out[x] = SnesPPUProbeFinishPacked<FullIntensity, Carrier16>(
+                SnesPPUProbePackedMath<Subtract>(a, operand, (h & bit) != 0), brightness);
         }
     }
 }
@@ -410,22 +1136,23 @@ static inline void SnesPPUProbeComposeFastBrightness(Uint32 *out,
     const Uint8 *main, const Uint8 *sub, const Uint32 *lut,
     const Uint32 *packed, const Uint8 *mainMask, const Uint8 *subMask,
     const Uint8 *halfMask, Uint32 fixedColor, unsigned intensity,
-    SnesPPUProbeFixedCache *cache)
+    SnesPPUProbeFixedCache *cache, SnesPPUProbePairCache *pairs = 0)
 {
     const unsigned brightness = intensity * 128u / 15u;
     if (intensity == 15)
         SnesPPUProbeComposeFastImpl<FixedSub,Subtract,true,Carrier16,Bound>(
-            out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,brightness,cache);
+            out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,brightness,cache,pairs);
     else
         SnesPPUProbeComposeFastImpl<FixedSub,Subtract,false,Carrier16,Bound>(
-            out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,brightness,cache);
+            out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,brightness,cache,pairs);
 }
 template<bool Carrier16, bool Bound = false>
 static inline void SnesPPUProbeComposeFast(Uint32 *out,
     const Uint8 *main, const Uint8 *sub, const Uint32 *lut,
     const Uint32 *packed, const Uint8 *mainMask, const Uint8 *subMask,
     const Uint8 *halfMask, Uint32 fixedColor, bool fixedSub,
-    bool subtract, unsigned intensity, SnesPPUProbeFixedCache *cache = 0)
+    bool subtract, unsigned intensity, SnesPPUProbeFixedCache *cache = 0,
+    SnesPPUProbePairCache *pairs = 0)
 {
     // Unmasked dim lines do not need to visit 32 groups or decode masks.
     // Keep alpha semantics identical to the scalar compositor.
@@ -445,13 +1172,19 @@ static inline void SnesPPUProbeComposeFast(Uint32 *out,
         cache->Prepare(fixedColor, intensity, subtract, Carrier16);
         if (Bound) cache->PrepareBound();
     }
+    // Full intensity uses complete repeated cells only; MMI handles misses.
+    // Dim math uses palette pairs, where avoiding per-pixel scaling pays.
+    if (fixedSub || !mainMask || !pairs ||
+        !pairs->Prepare(fixedColor,intensity,subtract,Carrier16))
+        pairs = 0;
     fixedColor = SnesPPUProbePack(fixedColor);
     if (fixedSub) {
         if (subtract) SnesPPUProbeComposeFastBrightness<true,true,Carrier16,Bound>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache);
         else SnesPPUProbeComposeFastBrightness<true,false,Carrier16,Bound>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache);
     } else {
-        if (subtract) SnesPPUProbeComposeFastBrightness<false,true,Carrier16>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache);
-        else SnesPPUProbeComposeFastBrightness<false,false,Carrier16>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache);
+        if (subtract) SnesPPUProbeComposeFastBrightness<false,true,Carrier16>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache,pairs);
+        else SnesPPUProbeComposeFastBrightness<false,false,Carrier16>(out,main,sub,lut,packed,mainMask,subMask,halfMask,fixedColor,intensity,cache,pairs);
+        if (pairs) pairs->EndLine(intensity == 15);
     }
 }
 
